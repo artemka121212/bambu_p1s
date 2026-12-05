@@ -1,0 +1,18 @@
+# Local Secrets & Credentials
+.env
+.env.local
+
+# Python Cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Personal Local Workspaces, Builds & Sliced Outputs
+projects/
+work/
+output/
+
+# Temporary Slicing & Build Artifacts
+*.tmp.*
+*_temp.*
+result.json

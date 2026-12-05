@@ -1,0 +1,59 @@
+{
+  "name": "Bambu PETG HF / Basic (Calibrated)",
+  "material": "PETG",
+  "vendor": "Bambu Lab",
+  "density_g_cm3": 1.28,
+  "printer": "Bambu Lab P1S (0.4mm & 0.6mm nozzles)",
+  "build_plate": "Textured PEI Plate",
+  "temperatures": {
+    "nozzle_first_layer": 240,
+    "nozzle_other_layers": 240,
+    "nozzle_range": [230, 255],
+    "bed_textured_pei": 75,
+    "bed_initial_layer": 75,
+    "part_removal_max_bed_temp_c": 40
+  },
+  "volumetric_limits": {
+    "max_volumetric_speed_quality_mm3_s": 16.0,
+    "max_volumetric_speed_standard_mm3_s": 22.0,
+    "max_volumetric_speed_hf_mm3_s": 22.0
+  },
+  "extrusion": {
+    "flow_ratio": 0.96,
+    "pressure_advance_k": 0.035,
+    "pressure_advance_k_04mm": 0.035,
+    "pressure_advance_k_06mm": 0.024,
+    "inject_m900_start_gcode": true,
+    "retraction_length_mm": 0.8,
+    "retraction_speed_mm_s": 35.0,
+    "z_hop_mm": 0.4,
+    "z_hop_type": "Spiral Lift",
+    "process_z_hop_type": "Spiral Lift",
+    "reduce_infill_retraction": 0,
+    "xy_hole_compensation_mm": 0.0,
+    "xy_contour_compensation_mm": 0.0,
+    "bridge_flow": 0.95,
+    "bridge_speed_mm_s": 25
+  },
+  "cooling": {
+    "part_fan_min": 25,
+    "part_fan_max": 45,
+    "fan_off_first_layers": 3,
+    "overhang_fan_speed": 100,
+    "overhang_fan_threshold": "10%",
+    "auxiliary_fan_speed": 0,
+    "exhaust_fan_speed": 40,
+    "slow_down_layer_time_s": 8
+  },
+  "speed_recommendations_mm_s": {
+    "outer_wall_quality": 100,
+    "outer_wall_speed": 160,
+    "inner_wall": 240,
+    "sparse_infill": 240,
+    "solid_infill": 220,
+    "top_surface": 120,
+    "travel": 500,
+    "first_layer": 35
+  },
+  "notes": "Aligned with empirical P1S PETG-HF calibration: 240°C nozzle (prevents stringing on 37-42° overhangs/threads), 75°C Textured PEI bed, Aux fan 0% OFF, Part fan 25-45% for maximum interlayer weld strength (100% on overhangs >=10%), Flow 0.96, and M900 K0.035 (0.4mm) / K0.024 (0.6mm)."
+}

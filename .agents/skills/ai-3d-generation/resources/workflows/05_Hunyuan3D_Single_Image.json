@@ -1,0 +1,38 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "concept.png"
+    }
+  },
+  "2": {
+    "class_type": "Hy3D_2_1SimpleMeshGen",
+    "inputs": {
+      "model": "hunyuan_3d_v2.1.safetensors",
+      "image": ["1", 0],
+      "steps": 30,
+      "guidance_scale": 5.0,
+      "octree_resolution": 384
+    }
+  },
+  "3": {
+    "class_type": "Hy3DPostprocessMesh",
+    "inputs": {
+      "trimesh": ["2", 0],
+      "remove_floaters": true,
+      "remove_degenerate_faces": true,
+      "reduce_faces": true,
+      "max_facenum": 200000,
+      "smooth_normals": false
+    }
+  },
+  "4": {
+    "class_type": "Hy3DExportMesh",
+    "inputs": {
+      "trimesh": ["3", 0],
+      "filename_prefix": "hunyuan21_raw",
+      "file_format": "stl",
+      "save_file": true
+    }
+  }
+}

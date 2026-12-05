@@ -1,0 +1,46 @@
+{
+  "name": "DeepLee PLA+",
+  "material": "PLA+",
+  "vendor": "DeepLee",
+  "printer": "Bambu Lab P1S (0.4 nozzle)",
+  "build_plate": "Textured PEI Plate",
+  "temperatures": {
+    "nozzle_first_layer": 220,
+    "nozzle_other_layers": 215,
+    "nozzle_range": [205, 225],
+    "bed_textured_pei": 60,
+    "bed_initial_layer": 60
+  },
+  "volumetric_limits": {
+    "max_volumetric_speed_quality_mm3_s": 14.0,
+    "max_volumetric_speed_standard_mm3_s": 18.0,
+    "max_volumetric_speed_high_speed_mm3_s": 20.0
+  },
+  "extrusion": {
+    "flow_ratio": 0.98,
+    "pressure_advance_k": 0.022,
+    "retraction_length_mm": 0.8,
+    "retraction_speed_mm_s": 35.0,
+    "z_hop_mm": 0.4,
+    "z_hop_type": "Spiral Lift",
+    "process_z_hop_type": "Spiral Lift"
+  },
+  "cooling": {
+    "part_fan_min": 100,
+    "part_fan_max": 100,
+    "fan_off_first_layers": 1,
+    "auxiliary_fan_speed": 50,
+    "exhaust_fan_speed": 70
+  },
+  "speed_recommendations_mm_s": {
+    "outer_wall_quality": 80,
+    "outer_wall_speed": 180,
+    "inner_wall": 250,
+    "sparse_infill": 250,
+    "solid_infill": 220,
+    "top_surface": 120,
+    "travel": 500,
+    "first_layer": 50
+  },
+  "notes": "DeepLee PLA+ flows significantly better than Generic PLA. Safe volumetric flow is 18-20 mm³/s without skipping. Keep bed at 60°C for zero warping on Textured PEI."
+}

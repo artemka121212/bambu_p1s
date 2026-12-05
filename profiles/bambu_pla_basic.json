@@ -1,0 +1,46 @@
+{
+  "name": "Bambu PLA Basic / Matte",
+  "material": "PLA",
+  "vendor": "Bambu Lab",
+  "printer": "Bambu Lab P1S (0.4 nozzle)",
+  "build_plate": "Textured PEI Plate",
+  "temperatures": {
+    "nozzle_first_layer": 220,
+    "nozzle_other_layers": 220,
+    "nozzle_range": [190, 240],
+    "bed_textured_pei": 55,
+    "bed_initial_layer": 55
+  },
+  "volumetric_limits": {
+    "max_volumetric_speed_quality_mm3_s": 15.0,
+    "max_volumetric_speed_standard_mm3_s": 21.0,
+    "max_volumetric_speed_max_mm3_s": 22.0
+  },
+  "extrusion": {
+    "flow_ratio": 0.98,
+    "pressure_advance_k": 0.020,
+    "retraction_length_mm": 0.8,
+    "retraction_speed_mm_s": 30.0,
+    "z_hop_mm": 0.4,
+    "z_hop_type": "Spiral Lift",
+    "process_z_hop_type": "Spiral Lift"
+  },
+  "cooling": {
+    "part_fan_min": 100,
+    "part_fan_max": 100,
+    "fan_off_first_layers": 1,
+    "auxiliary_fan_speed": 70,
+    "exhaust_fan_speed": 70
+  },
+  "speed_recommendations_mm_s": {
+    "outer_wall_quality": 80,
+    "outer_wall_speed": 200,
+    "inner_wall": 300,
+    "sparse_infill": 270,
+    "solid_infill": 250,
+    "top_surface": 150,
+    "travel": 500,
+    "first_layer": 50
+  },
+  "notes": "Excellent surface finish and overhangs. Keep aux fan at 50-70% for small layers, reduce to 30% if large flat parts warp at edges."
+}
