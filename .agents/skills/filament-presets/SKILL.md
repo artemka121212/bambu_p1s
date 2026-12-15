@@ -24,17 +24,17 @@ Machine-readable JSON profiles live in [profiles/](..\..\..\profiles) and are in
 ## Critical Material Physics & Failure Prevention on P1S
 
 1. **Empirically Calibrated Black PETG-HF (`240°C / 75°C / Flow 0.96`)**:
-   - Printing PETG-HF at `255/250°C` causes stringing and blobs on `37°–42°` snap-clips, V-rails, and `45°` FDM threads; **`240°C` all layers** eliminates stringing while maintaining peak layer fusion.
-   - Keep `additional_cooling_fan_speed = ["0"]` (**Aux Fan `0%` MANDATORY**) and cap continuous Part Fan to **`25–45%`** (`close_fan_the_first_x_layers = "3"`, `during_print_exhaust_fan_speed = "40"`, `slow_down_layer_time = "8"`), boosting to **`100%` only on overhangs `>= 10%`**. Excessive continuous part fan (`70–80%`) weakens PETG interlayer weld strength.
-   - Retraction & travel: `0.8 mm @ 35 mm/s`, **`Spiral Lift` (`0.4 mm`)**, and **`reduce_infill_retraction = "0"`** so the nozzle never drags oozed PETG across Gyroid infill.
-   - **Cool-Down Before Removal**: Let the Textured PEI plate cool **`< 40°C`** before detaching large flat PETG panels (`>= 160–240 mm`) so hot plastic never warps permanently.
+   - Printing PETG-HF at `255/250°C` causes stringing and blobs on overhangs, snap-fits, and `45°` FDM threads; **`240°C` (`0.4 mm`) / `230→235°C` (`0.6 mm` Rapid PETG)** eliminates stringing while maintaining layer fusion.
+   - Keep `additional_cooling_fan_speed = ["0"]` (**Aux Fan `0%` MANDATORY**) and cap continuous Part Fan to **`25–45%`** (`35–65%` on `0.6 mm` Rapid PETG, boosting to **`100%` only on overhangs `>= 10%`**). Excessive continuous part fan weakens PETG interlayer weld strength.
+   - Retraction & travel: `0.7–0.8 mm @ 35–45 mm/s`, **`Slope Lift` / `Spiral Lift`**, and **`reduce_infill_retraction = "0"`** (`reduce_infill_retraction_mode = "Disabled"`) so the nozzle never drags oozed PETG across Gyroid infill.
+   - **Cool-Down Before Removal**: Let the Textured PEI plate cool **`< 40°C`** before detaching large flat PETG parts so hot plastic never warps permanently.
 
 2. **Explicit `M900` Linear Advance Override vs Uncalibrated AMS Slots**:
    - Non-RFID / uncalibrated AMS slots (`cali_idx = -1`) report a firmware fallback `k = 0.020` over MQTT. Never let uncalibrated AMS `k = 0.020` overwrite empirical PA, and always append **`M900 K0.035`** (`0.4 mm` nozzle) or **`M900 K0.024`** (`0.6 mm` nozzle) into `filament_start_gcode` alongside `enable_pressure_advance = "1"`, plus register all filament keys in `different_settings_to_system[1]` (note: stock `Generic PETG HF @BBL P1S 0.6 nozzle` defaults to `220°C` if left un-overridden!).
 
 3. **Dual-Nozzle (`0.4 mm + 0.6 mm`) Hotend Ceiling (`~18–21 mm³/s`)**:
-   - Use **`0.4 mm` nozzle** (`0.42 mm` line width, `0.16–0.20 mm` layer, `160/240 mm/s`, `elefant_foot_compensation = 0.08 mm`) for precision mechanics, dovetail keys, hinges, latches, and cradles.
-   - Use **`0.6 mm` nozzle** (`0.62 mm` line width, `0.24 mm` layer, `120/145 mm/s`, `elefant_foot_compensation = 0.15 mm`, `Generic PETG HF @BBL P1S 0.6 nozzle`) for large structural panels and heavy-duty clamps. Avoid `0.8 mm` (drops speed to `~64 mm/s` at the `21 mm³/s` P1S melt limit while adding `+25–35%` wall mass and coarsening snap teeth).
+   - Use **`0.4 mm` nozzle** (`0.42 mm` line width, `0.16–0.20 mm` layer, `elefant_foot_compensation = 0.08 mm`) for precision mechanical parts, threads, and tight clearances.
+   - Use **`0.6 mm` nozzle** (`0.62 mm` line width, `0.24 mm` layer, `elefant_foot_compensation = 0.15 mm`, `Generic PETG HF @BBL P1S 0.6 nozzle`) for large structural housings and brackets. Avoid `0.8 mm` for fine mechanical parts (`~18–21 mm³/s` P1S melt limit).
    - Keep `xy_hole_compensation = "0"`, `xy_contour_compensation = "0"`, and `enable_arc_fitting = "1"` (`G2/G3` arcs).
 
 4. **PETG Layer Height & Bridging Across Internal Cavities**:

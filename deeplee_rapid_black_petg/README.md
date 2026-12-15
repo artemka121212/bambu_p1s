@@ -42,7 +42,7 @@ Empirically calibrated black PETG profile tuned specifically for **DeepLee PETG 
 3. **Drying & AMS Humidity Policy:**
    - Bambu MQTT humidity scale: `5 = Grade A (Dry)` .. `3 = Grade C (RH <= 20%)` .. `1 = Grade E (Very Wet)`.
    - Print **DeepLee PETG Rapid Black** only at **Index `>= 3` (`Grade A–C`)**.
-   - If `Index <= 2`, dry at **`65 °C` for `4–6 h`** (AMS 2 Pro remote preset: `python scripts/bambu_p1s_client.py dry --preset petg --confirm-user-approved`).
+   - If `Index <= 2`, dry at **`65 °C` for `6–8 h`** before printing.
 4. **Textured PEI Removal:** Let the bed cool **below `40 °C`** before detaching large flat parts to avoid warping or damaging the PEI coating.
 5. **CoreXY Infill & Z-Hop:** Never use `Grid` infill (nozzle collisions at CoreXY speeds). Use `Gyroid` or `Crosshatch` with `Slope Lift` / `Spiral Lift` and `reduce_infill_retraction = 0`.
 
@@ -50,13 +50,12 @@ Empirically calibrated black PETG profile tuned specifically for **DeepLee PETG 
 
 ## 3. Empirical Mechanical Clearances (P1S Black PETG)
 
-| Joint / Feature | Clearance (`mm`) |
+| Fit Type | Clearance (`mm`) |
 | :--- | :---: |
-| Snug butterfly / dovetail key | `0.08 mm` |
-| Tight Fit-Check coupon test | `0.04 mm` |
-| Sliding rail / linear slot | `0.30 mm` |
-| Horizontal teardrop hinge (radial) | `0.16 mm` |
-| Cantilever snap pin | `0.15 mm` |
+| Tight interlocking joint | `0.08 mm` |
+| Snug snap-fit / alignment pin | `0.15 mm` |
+| Free rotation / horizontal pin | `0.16 mm` |
+| Smooth sliding rail / linear slot | `0.30 mm` |
 | 45° FDM helical thread (radial) | `0.30 mm` |
 
 ---

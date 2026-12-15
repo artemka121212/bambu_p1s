@@ -1,68 +1,77 @@
 [🇬🇧 English](README.md) | 🇷🇺 **Русский**
 
-# Bambu Lab P1S — Инженерный стек CAD, DFM и нарезки
+# Bambu Lab P1S — Мультиагентная студия CAD, Blender и нарезки
 
-Параметрический CAD (`build123d` + `bd_warehouse`), послойный DFM-контроль полостей (`dfm_validator.py`), лечение сеток через Blender `MANIFOLD`, CLI-проверенная сборка `.3mf` под **Bambu Studio `2.9.2`**, пост-обработка G-code, локальный ComfyUI 3D (`Trellis 2` / `Hunyuan3D 2.1`) и локальная телеметрия/управление для **Bambu Lab P1S + AMS / AMS 2 Pro** (работает параллельно с Bambu Handy и OrcaSlicer `2.5+`).
+Мультиагентный пайплайн, объединяющий **AI-агентов**, **параметрический CAD (`build123d`)**, **headless Blender 5.2**, **локальный ComfyUI 3D**, **DFM-аудит полостей** и **CLI-проверяемую нарезку в Bambu Studio `2.9.2`** для **Bambu Lab P1S + AMS** (работает параллельно с Bambu Handy и OrcaSlicer `2.5+`).
 
-> **Профили и справочники:**
+> **Откалиброванные профили и заметки:**
 > - **Обновлённый профиль Rapid PETG под BS 2.9.2 (что, как и почему):** [`profiles/petg_rapid_black_bs29_v2.json`](profiles/petg_rapid_black_bs29_v2.json) · [`profiles/README.md`](profiles/README.md)
 > - **Справочник DeepLee / ELEGOO Rapid PETG (`0.2 / 0.4 / 0.6 / 0.8 мм`):** [`deeplee_rapid_black_petg/README.ru.md`](deeplee_rapid_black_petg/README.ru.md)
-> - **Удалённая сушка в AMS 2 Pro:** [`ams_drying/README.md`](ams_drying/README.md)
 
 ---
 
-## Основные модули
+## Архитектура пайплайна
 
-1. **Параметрический CAD и сборки ([`scripts/cad_core.py`](scripts/cad_core.py), [`scripts/assembly_core.py`](scripts/assembly_core.py), [`scripts/reverse_engineer.py`](scripts/reverse_engineer.py))**
-   - Аналитические тела в `build123d` (вычитание полостей последним шагом), самонесущие отверстия `Teardrop`, зенковки с жертвенным слоем, посадки под вплавляемые гайки, карманы под магниты/гайки (`--pause-at-z`), защёлки и print-in-place шарниры 45°.
-   - Проверка сборок `verify_assembly` (B-rep коллизии + зазоры `cKDTree` + центр тяжести), распил деталей `> 256 мм` на замки «ласточкин хвост», `Gridfinity` / `openGrid`, авто-раскладка с обходом зоны резака `18 × 28 мм` и реверс-инжиниринг по фото с ArUco.
+```
+Задача / Чертёж / Фото
+   │
+   ├─► Параметрический CAD (build123d) или AI 3D (ComfyUI Trellis 2 / Hunyuan3D 2.1)
+   │
+   ├─► 2D Visual Gate и DFM-аудит (Z-срезы полостей, manifold и кратность стенок)
+   │
+   ├─► Синхронизация с Blender 5.2 (MANIFOLD surgical-heal, подрезка дна, 6-видовой QA-рендер)
+   │
+   ├─► Нарезка CLI Bambu Studio 2.9.2 + аудит и пост-обработка G-code
+   │
+   └─► Готовый .3mf + телеметрия P1S и учёт катушек (совместимо с Bambu Handy)
+```
 
-2. **DFM-аудит, ремонт сеток и визуальный QA ([`scripts/dfm_validator.py`](scripts/dfm_validator.py), [`scripts/blender_mesh_tools.py`](scripts/blender_mesh_tools.py), [`scripts/render_visual_qa.py`](scripts/render_visual_qa.py))**
-   - Z-сканирование сечений через `shapely` выявляет запломбированные каналы, замкнутые пустоты, неслитые оболочки и стенки тоньше кратности сопла (`0.42 / 0.62 мм`); автоматически включает `support_on_build_plate_only = 1` для полых деталей.
-   - Неразрушающий `surgical-heal` через `MANIFOLD` сохраняет резьбы и CAD-грани; `render_2d_blueprint.py` и `render_visual_qa.py` строят 2D-разрезы и 6-видовой QA-лист.
+## Ключевые возможности
 
-3. **Нарезка под Bambu Studio `2.9.2` и аудит G-code ([`scripts/bambu_project_builder.py`](scripts/bambu_project_builder.py), [`scripts/gcode_inspector.py`](scripts/gcode_inspector.py))**
-   - Строгая C++ JSON-схема (`02.09.02.65`, скаляры `str`, массивы `list[str]`) для сопел `0.2 / 0.4 / 0.6 / 0.8 мм`: охлаждение `consistent_surface` (равномерный глянец без полос), глажка интерфейса поддержек (`--support-ironing`), нативные мосты зенковок (`--counterbore-bridging partiallybridge|sacrificiallayer`), процедурный fuzzy skin (`perlin`, `voronoi`, `billow`, `ridgedmulti`, `ripple`), `--alternate-extra-wall`, `seam_placement_away_from_overhangs`, `--scarf-seam`, `--ironing`, `--dual` PLA/PETG интерфейс поддержек, явный `M900 K...`, обязательный `Aux Fan = 0%` для PETG и нативные метаданные сушки AMS 2 Pro.
-   - Обязательная проверка через `bambu-studio.exe --slice 0` и аудит G-code (`M900`, `M106 P2`, зона резака, смены филамента, паузы, короткие слои, мосты).
+1. **Мультиагентная оркестрация ([`.agents/`](.agents/), [`AGENTS.md`](AGENTS.md))**
+   - Специализированные агенты (`cad_engineer`, `blender_sculptor`, `ai_3d_generator`, `visual_inspector`, `print_slicer`, `printer_telemetry`) соблюдают правила печатаемости, кратность стенок сопла и обязательные проверки перед нарезкой.
 
-4. **Пост-обработка G-code ([`scripts/gcode_postprocess.py`](scripts/gcode_postprocess.py))**
-   - Работает с `.gcode` и `.gcode.3mf` (с пересчётом `Metadata/plate_*.gcode.md5`):
-     - `brick-layers` (+ опция `--sine-infill`) — смещённые на полслоя внутренние стенки и синусоидальное заполнение для роста Z-прочности.
-     - `zaa` — субслойный Z Anti-Aliasing на пологих склонах против «лесенки».
-     - `non-planar-ironing` — непланарная глажка пологих верхних поверхностей с проверкой клиренса сопла P1S.
-     - `layer-rescue` — восстановление печати строго через `G28 X Y` без хоминга Z.
-     - `inject-pause` (`M400 U1`) и зональный `fuzzy-band`.
+2. **Синхронизация с Blender 5.2 и визуальный QA ([`scripts/blender_mesh_tools.py`](scripts/blender_mesh_tools.py), [`scripts/render_visual_qa.py`](scripts/render_visual_qa.py), [`scripts/render_2d_blueprint.py`](scripts/render_2d_blueprint.py))**
+   - Неразрушающий `surgical-heal` через точный `MANIFOLD` булев солвер Blender 5.2 (лечит сетку без вокселизации и потери острых CAD-граней/резьб), выравнивание базы на `Z = 0`, выемка полости и децимация.
+   - Автоматические 2D-чертежи сечений (Visual Gate) и 6-видовые студийные QA-листы с осевым разрезом полости и тепловой картой нависаний.
 
-5. **Локальная телеметрия P1S, учёт катушек и оффлайн-детектор брака ([`scripts/bambu_p1s_client.py`](scripts/bambu_p1s_client.py), [`scripts/spool_ledger.py`](scripts/spool_ledger.py))**
-   - Локальные MQTT (8883) и Implicit FTPS (990): слоты и влажность AMS (`5 = Grade A .. 1 = Grade E`), камера TLS/RTSP, `inspect-3mf`, `preflight` с проверкой сопла, подтверждаемый `start-print`, `skip` (`skip_objects`) и сушка AMS 2 Pro (`dry` / `dry-stop`).
-   - Замкнутый `watch`: контроль HMS, пауз, остывания стола PEI (`< 40 °C`), опциональный локальный оффлайн-детектор «спагетти» (`--spaghetti-watch`, OpenCV или пользовательская ONNX-модель), автоматическое списание потраченного пластика (полное или пропорциональное при срыве) в `spool_ledger.py` и журнал печати.
-   - `spool_ledger.py` поддерживает учёт не-RFID катушек и резервов, расчёт бюджета на очередь пластин, историю печатей и экспорт/импорт NFC-схемы `OpenTag3D`.
+3. **Параметрический CAD, сборки и локальный AI 3D ([`scripts/cad_core.py`](scripts/cad_core.py), [`scripts/assembly_core.py`](scripts/assembly_core.py), [`scripts/comfy_3d_client.py`](scripts/comfy_3d_client.py), [`scripts/reverse_engineer.py`](scripts/reverse_engineer.py))**
+   - Аналитическое моделирование в `build123d` (вычитание полостей последним шагом), самонесущие отверстия, посадки под крепёж, проверка коллизий и зазоров сборок (`verify_assembly`), распил крупногабаритных деталей (`> 256 мм`), раскладка с обходом зоны резака `18 × 28 мм` и реверс-инжиниринг по фото с ArUco.
+   - Интеграция с локальным ComfyUI (`Trellis 2`, `Hunyuan3D 2.1`, полировка GeometryPack, доработка CAD-болванок и барельефы), проходящая через тот же DFM и Blender QA-контроль.
+
+4. **DFM-аудит и CLI-нарезка Bambu Studio `2.9.2` ([`scripts/dfm_validator.py`](scripts/dfm_validator.py), [`scripts/bambu_project_builder.py`](scripts/bambu_project_builder.py), [`scripts/gcode_inspector.py`](scripts/gcode_inspector.py), [`scripts/gcode_postprocess.py`](scripts/gcode_postprocess.py))**
+   - Послойное Z-сканирование через `shapely` ловит запломбированные каналы, замкнутые пустоты, неслитые оболочки и тонкие стенки (`0.4 / 0.6 мм`), автоматически защищая полые детали флагом `support_on_build_plate_only = 1`.
+   - Запись проверенной C++ JSON-схемы **Bambu Studio `02.09.02.65`** (`str` / `list[str]`): откалиброванные профили под `0.2 / 0.4 / 0.6 / 0.8 мм`, охлаждение `consistent_surface` (равномерный глянец), глажка интерфейса поддержек (`--support-ironing`), нативные мосты зенковок (`--counterbore-bridging`), процедурный fuzzy skin (`perlin`, `voronoi` и др.), `--alternate-extra-wall`, `--scarf-seam`, `--ironing`, `--dual` PLA/PETG интерфейс, явный `M900` PA и `Aux Fan = 0%` для PETG.
+   - Каждый `.3mf` проверяется через `bambu-studio.exe --slice 0` и `gcode_inspector.py`; `gcode_postprocess.py` добавляет `brick-layers` (+ `--sine-infill`), `zaa` (Z Anti-Aliasing), `non-planar-ironing`, `layer-rescue`, `inject-pause` и `fuzzy-band` с пересчётом `.md5`.
+
+5. **Телеметрия P1S, оффлайн-проверка камеры и учёт катушек ([`scripts/bambu_p1s_client.py`](scripts/bambu_p1s_client.py), [`scripts/spool_ledger.py`](scripts/spool_ledger.py))**
+   - Локальная телеметрия MQTT/TLS (слоты и влажность AMS `Grade A–E`), снимки с камеры, инспекция `.3mf`, локальный оффлайн-анализ кадров на брак (`check-frame` / `watch --spaghetti-watch`) и учёт не-RFID катушек с историей печати и экспортом `OpenTag3D`.
 
 ---
 
 ## Быстрый старт
 
-1. Скопируйте `.env.example` в `.env` и заполните локальные данные принтера (`BAMBU_IP`, `BAMBU_SERIAL`, `BAMBU_ACCESS_CODE`) и пути к инструментам (`BLENDER_EXE`, `BAMBU_STUDIO_EXE`, опционально `ORCA_SLICER_EXE` / `COMFYUI_*`).
+1. Скопируйте `.env.example` в `.env` и укажите локальные параметры P1S (`BAMBU_IP`, `BAMBU_SERIAL`, `BAMBU_ACCESS_CODE`) и пути к инструментам (`BLENDER_EXE`, `BAMBU_STUDIO_EXE`, опционально `ORCA_SLICER_EXE` / `COMFYUI_*`).
 2. Запускайте команды из корня репозитория:
 
 ```powershell
-# Проверить катушки, PA-статус и индекс влажности AMS
+# Проверить слоты, PA-статус и индекс влажности AMS
 python scripts/bambu_p1s_client.py status
 
 # Проверить геометрию и внутренние полости
 python scripts/dfm_validator.py models/demo_p1s_mounting_bracket.stl
 
+# Лечение сетки через Blender MANIFOLD и 6-видовой QA-лист
+python scripts/blender_mesh_tools.py surgical-heal models/demo_p1s_mounting_bracket.stl output/healed.stl
+python scripts/render_visual_qa.py models/demo_p1s_mounting_bracket.stl output/renders
+
 # Собрать и проверить .3mf с профилем Rapid PETG под Bambu Studio 2.9.2
 python scripts/bambu_project_builder.py models/demo_p1s_mounting_bracket.step --material petg_rapid_bs29 --nozzle 0.6 --mode mechanical --ams-slot 1 --scarf-seam contour
 
-# Пост-обработка G-code (BrickLayers + синусоидальное заполнение, ZAA, непланарная глажка, Layer Rescue)
+# Пост-обработка G-code (BrickLayers + синусоидальное заполнение, ZAA, непланарная глажка)
 python scripts/gcode_postprocess.py brick-layers output/part.gcode.3mf --sine-infill
 python scripts/gcode_postprocess.py zaa output/part.gcode.3mf
 python scripts/gcode_postprocess.py non-planar-ironing output/part.gcode.3mf
-python scripts/gcode_postprocess.py layer-rescue output/part.gcode.3mf --resume-z 12.4
-
-# Наблюдение за печатью с оффлайн-детектором спагетти и автосписанием катушки
-python scripts/bambu_p1s_client.py watch --file output/part.gcode.3mf --ams-mapping 0 --snapshot-first-layer --spaghetti-watch
 
 # Запустить автотесты (включая реальную проверку нарезки CLI Bambu Studio)
 pytest -v tests/test_studio_pipeline.py
@@ -74,10 +83,9 @@ pytest -v tests/test_studio_pipeline.py
 
 | Папка | Содержимое |
 | :--- | :--- |
-| `scripts/` | CAD, сборки, DFM, ремонт Blender, сборщик под Bambu Studio `2.9.2`, пост-обработка/инспектор G-code, калибровка, ComfyUI 3D, клиент P1S и учёт катушек |
-| `profiles/` | Откалиброванные JSON-профили (включая `petg_rapid_black_bs29_v2.json` и `deeplee_petg_rapid.json`), базовая схема P1S `02.09.02.65` и шаблон `spools.example.json` |
+| `.agents/` | Профили агентов, правила печати/оборудования, навыки и шаблоны ComfyUI |
+| `scripts/` | Модули Blender и QA-рендера, CAD/сборки, DFM-валидатор, сборщик под Bambu Studio `2.9.2`, пост-обработка/инспектор G-code, клиент ComfyUI 3D, телеметрия P1S и учёт катушек |
+| `profiles/` | Откалиброванные JSON-профили (`petg_rapid_black_bs29_v2.json`, `deeplee_petg_rapid.json`, `black_petg_hf_calibrated.json`, PLA), базовая схема BS `02.09.02.65` и `spools.example.json` |
 | `deeplee_rapid_black_petg/` | Двуязычный справочник по профилю DeepLee / ELEGOO Rapid PETG Black (`0.2 / 0.4 / 0.6 / 0.8 мм`) |
-| `ams_drying/` | Протокол MQTT и пресеты удалённой сушки в AMS 2 Pro |
 | `models/` | Эталонный параметрический пример (`demo_p1s_mounting_bracket`) |
 | `tests/` | Набор автотестов `pytest` (`test_studio_pipeline.py`) |
-| `.agents/` | Роли агентов, правила печати/железа, навыки и шаблоны ComfyUI |

@@ -7,10 +7,10 @@ Empirical tolerances calibrated for **Bambu Lab P1S (`0.4 mm` & `0.6 mm` nozzles
 | Fit Type | PLA / PLA+ (Radial) | Calibrated Black PETG-HF (Radial) | Typical Use Case |
 | :--- | :--- | :--- | :--- |
 | **Loose / Free Rotation** | `0.30 - 0.35 mm` | `0.30 - 0.35 mm` | Free slip-on lids, non-precision pins |
-| **Smooth Sliding Rail / Drawer** | `0.20 - 0.22 mm` | **`0.30 mm`** (`0.08 mm` on self-centering `42°` V-ski) | Drawer runners, sliding V-rail cradles |
-| **Horizontal Teardrop Hinge Pin** | `0.15 mm` | **`0.16 mm`** (`Ø5.20 mm` pin in `Ø5.52 mm` teardrop bore) | Zero-slop printable knuckles |
-| **Snug / Snap-Fit Locator** | `0.12 - 0.15 mm` | **`0.15 mm`** | Snap-in glazing beads (`37°` wedge), alignment pins |
-| **Locking Butterfly Dovetail Key** | `0.06 - 0.08 mm` | **`0.08 mm`** (`+0.06 mm` base lead-in; `0.04 mm` tight test coupon) | Zero-play structural panel seams (`0.4 mm` nozzle) |
+| **Smooth Sliding Rail / Track** | `0.20 - 0.22 mm` | **`0.30 mm`** | Linear guides, sliding drawers/rails |
+| **Horizontal Pivot Pin** | `0.15 mm` | **`0.16 mm`** | Printable pivot axles / hinges |
+| **Snug / Snap-Fit Locator** | `0.12 - 0.15 mm` | **`0.15 mm`** | Alignment pins, snap-fit clips |
+| **Tight Interlocking Joint** | `0.06 - 0.08 mm` | **`0.08 mm`** | Structural panel joints (`0.4 mm` nozzle) |
 | **Permanent Press Fit** | `0.05 - 0.10 mm` | `0.08 - 0.12 mm` | Bearings (`608`), permanent dowels |
 
 ## 2. Vertical Cylindrical Hole Shrinkage Compensation
@@ -48,7 +48,7 @@ Use `make_heat_set_insert_cutter("M3")` from [cad_core.py](..\..\..\..\scripts\c
 - **Avoid standard fine ISO 60° threads (`pitch < 1.5 mm`)**: `60°` included angle creates a `60°` overhang from vertical (`30°` from horizontal), causing rough stringing in PETG.
 - **Preferred FDM Thread Profile**:
   - **Flank Angle**: **`45°` from vertical** (`90°` included trapezoidal thread) — prints 100% cleanly at high speed with zero overhang curl.
-  - **Pitch**: `2.0 - 3.2 mm` (`e.g., M15 x 3.2` for heavy-duty `0.6 mm` nozzle clamps; `2.0 - 3.0 mm` for `0.4 mm` containers `Ø 20 - 70 mm`).
+  - **Pitch**: `2.0 - 3.2 mm` (`2.0 - 3.0 mm` for `0.4 mm` containers `Ø 20 - 70 mm`; `3.0 - 3.2 mm` for heavy `0.6 mm` fasteners).
   - **Crest/Root Truncation**: flatten sharp thread tips by `0.3 - 0.4 mm` so Arachne lays a clean perimeter loop.
-  - **Radial Thread Clearance**: `0.22 - 0.28 mm` (`0.4 mm` nozzle) or **`0.30 mm`** (`0.6 mm` nozzle heavy clamp screws).
+  - **Radial Thread Clearance**: `0.22 - 0.28 mm` (`0.4 mm` nozzle) or **`0.30 mm`** (`0.6 mm` nozzle).
   - **Lead-In Chamfer**: always trim/chamfer the start and end of the helix so the thread never starts as a paper-thin knife edge on `Z = 0`.

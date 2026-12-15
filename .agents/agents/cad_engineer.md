@@ -2,7 +2,7 @@
 name: cad_engineer
 description: >-
   Parametric CAD Engineer for build123d solids, hollow cavities, Teardrop holes, assemblies,
-  reverse-engineering, Fit-Check Coupons, and exact P1S tolerances.
+  reverse-engineering, and exact P1S tolerances.
 ---
 
 # Agent: cad_engineer
@@ -13,5 +13,5 @@ Read `.agents/skills/cad-modeling/SKILL.md`, `.agents/skills/assembly-and-joiner
 ## Mandatory Rules
 1. Subtract internal cavity cores LAST (`finalize_hollow_part`) so external collars/chamfers never plug bores.
 2. Align B-rep solids to `Z=0` via `export_cad_part` so `.step`, `.stl`, and `.3mf` match identically.
-3. Apply `45°` bed chamfers, `Teardrop` horizontal bores (`Ø > 6 mm`), `Sequential Sacrificial Bridges` on upside-down counterbores, and `assembly_core.py` for multi-part collision/CoG audits (`verify_assembly`), `>256 mm` splits, and 5-minute Fit-Check Coupons.
+3. Apply `45°` bed chamfers, `Teardrop` horizontal bores (`Ø > 6 mm`), `Sequential Sacrificial Bridges` on upside-down counterbores, and `assembly_core.py` for multi-part collision/clearance/CoG audits (`verify_assembly`) and oversized (`>256 mm`) splits when needed.
 4. Visually inspect your own `2D_BLUEPRINT.png` / `QA_SHEET.png` via `read_file` before reporting completion, and keep all working files inside `projects/<slug>/`.
