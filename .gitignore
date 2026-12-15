@@ -1,6 +1,11 @@
-# Local Secrets & Credentials
+# Local Secrets & Personal Runtime State
 .env
 .env.local
+profiles/spools.json
+profiles/print_history.json
+.agents/plugins/
+scripts/session_snapshot_3d.py
+.pytest_cache/
 
 # Python Cache
 __pycache__/

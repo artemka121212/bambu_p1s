@@ -240,6 +240,104 @@ bm.free()
     return run_blender_script(script)
 
 
+def planar_bed_cut(
+    input_mesh: str,
+    output_mesh: str,
+    bed_cut_mm: float = 0.40,
+    ground_z0: bool = True
+) -> str:
+    """
+    Non-destructive planar bottom cut + Z=0 grounding without voxel remeshing.
+    Uses Blender 5.2 MANIFOLD Boolean difference + micro-island cleanup so through-holes
+    and crisp GeometryPack/CAD edges are preserved with flat PEI bed contact.
+    """
+    in_p = os.path.abspath(input_mesh).replace("\\", "/")
+    out_p = os.path.abspath(output_mesh).replace("\\", "/")
+
+    script = _blender_io_header(in_p) + f"""
+bpy.ops.object.select_all(action='DESELECT')
+for o in mesh_objs:
+    o.select_set(True)
+bpy.context.view_layer.objects.active = mesh_objs[0]
+if len(mesh_objs) > 1:
+    bpy.ops.object.join()
+obj = bpy.context.active_object
+bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+def _clean_bm(o):
+    bm = bmesh.new()
+    bm.from_mesh(o.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0005)
+    bmesh.ops.dissolve_degenerate(bm, dist=0.0001, edges=bm.edges)
+    b_edges = [e for e in bm.edges if e.is_boundary]
+    if b_edges:
+        bmesh.ops.holes_fill(bm, edges=b_edges, sides=0)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(o.data)
+    bm.free()
+
+_clean_bm(obj)
+
+bed_cut = {bed_cut_mm}
+if bed_cut > 0:
+    bbox = [obj.matrix_world @ v.co for v in obj.data.vertices]
+    if bbox:
+        xs = [v.x for v in bbox]
+        ys = [v.y for v in bbox]
+        zs = [v.z for v in bbox]
+        cut_z = min(zs) + bed_cut
+        sx = max(max(xs) - min(xs), 10.0) * 2.0 + 20.0
+        sy = max(max(ys) - min(ys), 10.0) * 2.0 + 20.0
+        sz = max(max(zs) - min(zs), 10.0) + 20.0
+        cx = (min(xs) + max(xs)) / 2.0
+        cy = (min(ys) + max(ys)) / 2.0
+
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(cx, cy, cut_z - sz / 2.0))
+        cutter = bpy.context.active_object
+        cutter.scale = (sx, sy, sz)
+        bpy.ops.object.transform_apply(scale=True)
+
+        bpy.context.view_layer.objects.active = obj
+        mod = obj.modifiers.new(name="PlanarBedCut", type='BOOLEAN')
+        mod.operation = 'DIFFERENCE'
+        mod.object = cutter
+        mod.solver = 'MANIFOLD'
+        bpy.ops.object.modifier_apply(modifier=mod.name)
+        bpy.data.objects.remove(cutter, do_unlink=True)
+
+        # Strip coplanar micro-sliver islands produced if cut_z aligns with a chamfer edge
+        bpy.ops.object.select_all(action='DESELECT')
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.mesh.separate(type='LOOSE')
+        bpy.ops.object.mode_set(mode='OBJECT')
+        parts = [o for o in bpy.data.objects if o.type == 'MESH']
+        if len(parts) > 1:
+            areas = [(o, sum(p.area for p in o.data.polygons)) for o in parts]
+            max_a = max(a for _, a in areas)
+            kept = []
+            for o, a in areas:
+                if a < min(1.5, max_a * 0.002):
+                    bpy.data.objects.remove(o, do_unlink=True)
+                else:
+                    kept.append(o)
+            if kept:
+                bpy.ops.object.select_all(action='DESELECT')
+                for o in kept:
+                    o.select_set(True)
+                bpy.context.view_layer.objects.active = kept[0]
+                if len(kept) > 1:
+                    bpy.ops.object.join()
+                obj = bpy.context.active_object
+
+        _clean_bm(obj)
+""" + _blender_export_footer(out_p, ground_z0=ground_z0)
+
+    return run_blender_script(script)
+
+
 def create_hollow_shell(
     input_mesh: str,
     output_mesh: str,
@@ -345,7 +443,7 @@ bpy.ops.object.modifier_apply(modifier=mod.name)
 
 def main():
     parser = argparse.ArgumentParser(description="Blender 5.2 Mesh Processing & Cavity-Safe Healing Bridge")
-    parser.add_argument("command", choices=["surgical-heal", "remesh", "hollow-shell", "decimate", "check"])
+    parser.add_argument("command", choices=["surgical-heal", "remesh", "bed-cut", "hollow-shell", "decimate", "check"])
     parser.add_argument("--input", help="Input mesh file (.stl, .obj, .glb)")
     parser.add_argument("--output", help="Output mesh file (.stl, .obj)")
     parser.add_argument("--voxel", type=float, default=0.25, help="Voxel size in mm for organic remeshing (default: 0.25)")
@@ -374,6 +472,9 @@ def main():
     elif args.command == "remesh":
         output = args.output or f"{stem}_remeshed{out_ext}"
         print(repair_and_remesh(args.input, output, voxel_size=args.voxel, bed_cut_mm=args.bed_cut))
+    elif args.command == "bed-cut":
+        output = args.output or f"{stem}_bedcut{out_ext}"
+        print(planar_bed_cut(args.input, output, bed_cut_mm=args.bed_cut))
     elif args.command == "hollow-shell":
         output = args.output or f"{stem}_hollow{out_ext}"
         print(create_hollow_shell(args.input, output, wall_mm=args.wall, drain_hole_radius_mm=args.drain_radius))

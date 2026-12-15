@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-01-01 00:00:00",
+  "slots": {
+    "1": {
+      "slot": "1",
+      "status": "loaded",
+      "profile": "deeplee_petg_rapid",
+      "name": "DeepLee PETG Rapid Black",
+      "brand": "DeepLee",
+      "material": "PETG Rapid",
+      "color_hex": "#000000",
+      "initial_weight_g": 1000.0,
+      "remaining_g": 1000.0,
+      "dried_at": null,
+      "notes": "Primary PETG spool in AMS Slot 1"
+    },
+    "2": {
+      "slot": "2",
+      "status": "unloaded",
+      "profile": "deeplee_petg_rapid",
+      "name": "ELEGOO Rapid PETG Black",
+      "brand": "ELEGOO",
+      "material": "PETG Rapid",
+      "color_hex": "#000000",
+      "initial_weight_g": 1000.0,
+      "remaining_g": 1000.0,
+      "dried_at": null,
+      "notes": "Compatible reserve spool for AMS auto-refill"
+    }
+  },
+  "history": []
+}

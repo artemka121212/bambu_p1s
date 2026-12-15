@@ -47,6 +47,9 @@ python scripts/bambu_p1s_client.py status
 # Запустить сушку по пресету (например, PETG: 65°C, 6 ч, охлаждение 45°C)
 python scripts/bambu_p1s_client.py dry --preset petg --confirm-user-approved
 
+# Запустить сушку с автоматической выгрузкой прутка из экструдера перед вращением катушек
+python scripts/bambu_p1s_client.py dry --preset petg --auto-unload --confirm-user-approved
+
 # Запустить сушку с произвольными параметрами
 python scripts/bambu_p1s_client.py dry --temp 60 --hours 4 --cooling-temp 45 --confirm-user-approved
 

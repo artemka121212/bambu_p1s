@@ -28,6 +28,11 @@ import zipfile
 from pathlib import Path
 
 try:
+    import spool_ledger
+except ImportError:
+    spool_ledger = None
+
+try:
     from dotenv import load_dotenv
     ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
     if ENV_PATH.exists():
@@ -160,6 +165,84 @@ def set_bambu_cfg(cfg: dict, key: str, value, diff_set: set = None):
         diff_set.add(key)
 
 
+def discover_material_choices() -> list[str]:
+    """Dynamically discovers all calibrated profiles/*.json stems and aliases."""
+    names = set(PROFILE_ALIASES.keys()) | set(PROFILE_ALIASES.values()) | {"auto"}
+    if PROFILES_DIR.exists():
+        for p in PROFILES_DIR.glob("*.json"):
+            stem = p.stem.lower()
+            if "base_config" in stem or "spools" in stem or "print_history" in stem:
+                continue
+            names.add(stem)
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    pid = str(data.get("preset_id", "")).strip().lower()
+                    if pid:
+                        names.add(pid)
+                    for alias in data.get("aliases", []) or []:
+                        a = str(alias).strip().lower()
+                        if a:
+                            names.add(a)
+            except Exception:
+                pass
+    return sorted(names)
+
+
+def apply_fast_start_gcode(start_gcode: str) -> str:
+    """
+    Safely trims redundant startup routines (repeated vibration sweep & double 50mm flush)
+    while preserving homing, AMS load, M412 runout detection, nozzle wipe, ABL gate, and PEI Z-offset.
+    """
+    gc = str(start_gcode or "")
+    gc = re.sub(
+        r";=+\s*mech mode fast check=+\s*.*?;=+\s*f?mech mode fast check=+",
+        ";===== FAST_START: skipped redundant mech mode sweep (keeping stored calibration) =====\nM975 S1 ; keep vibration suppression\n",
+        gc,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    gc = re.sub(
+        r"G92 E0\s*\nG1 E50 F200\s*\nM400\s*\nM104 S\[nozzle_temperature_initial_layer\]\s*\nG92 E0\s*\nG1 E50 F200",
+        "M104 S[nozzle_temperature_initial_layer]\nG92 E0\nG1 E25 F240 ; FAST_START concise purge",
+        gc,
+        count=1,
+    )
+    if "; FAST_START_APPLIED" not in gc:
+        gc = "; FAST_START_APPLIED\n" + gc
+    return gc
+
+
+def apply_low_poop_start_gcode(start_gcode: str) -> str:
+    """
+    Reduces the stock 100mm double startup poop purge (E50 + E50) to a single 30mm purge (E30),
+    while keeping M109 S250, homing, nozzle wipe, ABL, and mech mode fast check intact.
+    """
+    gc = str(start_gcode or "")
+    gc = re.sub(
+        r"G92 E0\s*\nG1 E50 F200\s*\nM400\s*\nM104 S\[nozzle_temperature_initial_layer\]\s*\nG92 E0\s*\nG1 E50 F200",
+        "M104 S[nozzle_temperature_initial_layer]\nG92 E0\nG1 E30 F240 ; LOW_POOP_START concise 30mm purge (vs 100mm stock)",
+        gc,
+        count=1,
+    )
+    if "; LOW_POOP_START_APPLIED" not in gc:
+        gc = "; LOW_POOP_START_APPLIED\n" + gc
+    return gc
+
+
+def apply_post_print_venting(end_gcode: str, vent_seconds: int, fan_pct: int = 70) -> str:
+    """Appends post-print chamber exhaust venting after heaters shut off."""
+    sec = max(10, min(1800, int(vent_seconds)))
+    pwm = int(round(max(20, min(100, int(fan_pct))) * 255 / 100))
+    gc = str(end_gcode or "").rstrip()
+    vent_block = (
+        f"\n; POST_PRINT_VENT_APPLIED seconds={sec} fan_pct={fan_pct}\n"
+        f"M106 P3 S{pwm} ; vent chamber fumes after print\n"
+        f"G4 S{sec} ; chamber vent hold\n"
+        f"M106 P3 S0 ; stop chamber exhaust fan\n"
+    )
+    return gc + "\n" + vent_block
+
+
 def load_filament_profile(preset_name: str) -> dict:
     query = (preset_name or "black_petg_hf_calibrated").lower().replace("-", "_").replace("+", "_plus").replace(" ", "_")
     mapped = PROFILE_ALIASES.get(query, query)
@@ -167,11 +250,27 @@ def load_filament_profile(preset_name: str) -> dict:
     if exact_path.exists():
         return json.loads(exact_path.read_text(encoding="utf-8"))
 
-    for p in PROFILES_DIR.glob("*.json"):
-        if "base_config" in p.stem.lower():
+    # Match exact preset_id or JSON aliases first (e.g. petg_rapid_bs29, elegoo_petg_rapid)
+    candidates = []
+    for p in sorted(PROFILES_DIR.glob("*.json")):
+        stem = p.stem.lower()
+        if "base_config" in stem or "spools" in stem or "print_history" in stem:
             continue
-        if mapped in p.stem.lower() or query in p.stem.lower():
-            return json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = str(data.get("preset_id", "")).strip().lower()
+        aliases = {str(a).strip().lower() for a in (data.get("aliases") or []) if str(a).strip()}
+        if mapped == pid or query == pid or mapped in aliases or query in aliases:
+            return data
+        candidates.append((stem, data))
+
+    for stem, data in candidates:
+        if mapped in stem or query in stem:
+            return data
 
     fallback = PROFILES_DIR / "black_petg_hf_calibrated.json"
     if not fallback.exists():
@@ -291,14 +390,23 @@ def _resolve_filament_meta(
         "zhop_fil_type": zhop_fil_type,
         "fan_min": str(nz_cfg.get("fan_min_speed", cool_cfg.get("part_fan_min", 25 if is_petg else 100))),
         "fan_max": str(nz_cfg.get("fan_max_speed", cool_cfg.get("part_fan_max_06mm", 55) if (is_06 and is_petg) else cool_cfg.get("part_fan_max", 45 if is_petg else 100))),
-        "fan_off_layers": str(nz_cfg.get("fan_off_first_layers", cool_cfg.get("fan_off_first_layers", 3 if is_petg else 1))),
+        "fan_off_layers": str(nz_cfg.get("fan_off_first_layers", cool_cfg.get("fan_off_first_layers", 1))),
+        "full_fan_layer": str(nz_cfg.get("full_fan_speed_layer", cool_cfg.get("full_fan_speed_layer", 3 if is_petg else 0))),
+        "retract_min_travel": str(nz_cfg.get("retraction_minimum_travel_mm", ext_cfg.get("retraction_minimum_travel_mm", 1.0))),
+        "slow_min_speed": str(nz_cfg.get("slow_down_min_speed", cool_cfg.get("slow_down_min_speed", 15 if is_petg else 20))),
         "aux_fan": str(nz_cfg.get("auxiliary_fan_speed", cool_cfg.get("auxiliary_fan_speed", 0 if is_petg else 60))),
         "exhaust_fan": str(nz_cfg.get("exhaust_fan_speed", cool_cfg.get("exhaust_fan_speed", 40 if is_petg else 70))),
         "slow_layer_s": str(nz_cfg.get("slow_down_layer_time_s", cool_cfg.get("slow_down_layer_time_06mm_s", 6) if (is_06 and is_petg) else cool_cfg.get("slow_down_layer_time_s", 8 if is_petg else 4))),
         "overhang_fan": str(nz_cfg.get("overhang_fan_speed", cool_cfg.get("overhang_fan_speed", 100))),
         "overhang_thresh": str(nz_cfg.get("overhang_fan_threshold", cool_cfg.get("overhang_fan_threshold", "50%"))),
         "start_gcode": start_gcode,
+        "end_gcode": str(nz_cfg.get("filament_end_gcode", ext_cfg.get("filament_end_gcode", "; filament end gcode \n\n"))),
         "temp_vitrif": "70" if is_petg else "45",
+        "cooling_slowdown_logic": str(nz_cfg.get("cooling_slowdown_logic", cool_cfg.get("cooling_slowdown_logic", "uniform_cooling"))),
+        "cooling_transition_dist": str(nz_cfg.get("cooling_perimeter_transition_distance", cool_cfg.get("cooling_perimeter_transition_distance", 10))),
+        "dry_temp": str(filament.get("drying_recommended", {}).get("temp_c", 65 if is_petg else 50)),
+        "dry_hours": str(filament.get("drying_recommended", {}).get("hours", 6 if is_petg else 4)),
+        "dry_cool_temp": str(filament.get("drying_recommended", {}).get("cooling_temp_c", 45 if is_petg else 40)),
     }
 
 
@@ -308,6 +416,7 @@ def _expand_filament_arrays(
     fil_diff: set,
     ams_eco: bool = False,
     scarf_type: str = "none",
+    cooling_logic: str = "auto",
 ):
     """
     Populates per-filament list[str] entries for N >= 1 slots while preserving Bambu C++ schema.
@@ -345,12 +454,25 @@ def _expand_filament_arrays(
         "fan_min_speed": [m["fan_min"] for m in slot_metas],
         "fan_max_speed": [m["fan_max"] for m in slot_metas],
         "close_fan_the_first_x_layers": [m["fan_off_layers"] for m in slot_metas],
+        "full_fan_speed_layer": [m["full_fan_layer"] for m in slot_metas],
+        "filament_retraction_minimum_travel": [m["retract_min_travel"] for m in slot_metas],
+        "slow_down_min_speed": [m["slow_min_speed"] for m in slot_metas],
         "additional_cooling_fan_speed": [m["aux_fan"] for m in slot_metas],
         "during_print_exhaust_fan_speed": [m["exhaust_fan"] for m in slot_metas],
         "slow_down_layer_time": [m["slow_layer_s"] for m in slot_metas],
         "overhang_fan_speed": [m["overhang_fan"] for m in slot_metas],
         "overhang_fan_threshold": [m["overhang_thresh"] for m in slot_metas],
         "filament_start_gcode": [m["start_gcode"] for m in slot_metas],
+        "filament_end_gcode": [m["end_gcode"] for m in slot_metas],
+        "cooling_slowdown_logic": [
+            cooling_logic if cooling_logic != "auto" else m["cooling_slowdown_logic"]
+            for m in slot_metas
+        ],
+        "cooling_perimeter_transition_distance": [m["cooling_transition_dist"] for m in slot_metas],
+        "filament_dev_ams_drying_temperature": [m["dry_temp"] for m in slot_metas],
+        "filament_dev_ams_drying_time": [m["dry_hours"] for m in slot_metas],
+        "filament_dev_drying_cooling_temperature": [m["dry_cool_temp"] for m in slot_metas],
+        "filament_dev_drying_softening_temperature": [m["temp_vitrif"] for m in slot_metas],
     }
 
     if scarf_type and scarf_type != "none":
@@ -381,12 +503,22 @@ def _expand_filament_arrays(
         "fan_min_speed",
         "fan_max_speed",
         "close_fan_the_first_x_layers",
+        "full_fan_speed_layer",
+        "filament_retraction_minimum_travel",
+        "slow_down_min_speed",
         "additional_cooling_fan_speed",
         "during_print_exhaust_fan_speed",
         "slow_down_layer_time",
         "overhang_fan_speed",
         "overhang_fan_threshold",
         "filament_start_gcode",
+        "filament_end_gcode",
+        "cooling_slowdown_logic",
+        "cooling_perimeter_transition_distance",
+        "filament_dev_ams_drying_temperature",
+        "filament_dev_ams_drying_time",
+        "filament_dev_drying_cooling_temperature",
+        "filament_dev_drying_softening_temperature",
         "filament_scarf_seam_type",
         "filament_long_retractions_when_cut",
         "filament_retraction_distances_when_cut",
@@ -410,7 +542,6 @@ def _expand_filament_arrays(
         cfg["filament_prime_volume"] = ["45"] * n
         cfg["filament_volume_map"] = [str(i) for i in range(n)]
         cfg["filament_nozzle_map"] = ["0"] * n
-        cfg["filament_end_gcode"] = ["; filament end gcode \n\n"] * n
         cfg["filament_cost"] = ["24.99"] * n
         cfg["activate_air_filtration"] = ["0"] * n
         cfg["complete_print_exhaust_fan_speed"] = [m["exhaust_fan"] for m in slot_metas]
@@ -422,9 +553,7 @@ def _expand_filament_arrays(
         cfg["supertack_plate_temp_initial_layer"] = ["45"] * n
         cfg["fan_cooling_layer_time"] = ["100"] * n
         cfg["first_x_layer_fan_speed"] = ["0"] * n
-        cfg["full_fan_speed_layer"] = ["0"] * n
         cfg["slow_down_for_layer_cooling"] = ["1"] * n
-        cfg["slow_down_min_speed"] = ["20"] * n
         for k, v in list(cfg.items()):
             if k.startswith("filament_") and isinstance(v, list) and len(v) in (1, 2) and len(v) != n:
                 cfg[k] = [v[0]] * n
@@ -634,11 +763,25 @@ def build_bambu_project(
     fuzzy_skin: str = "none",
     fuzzy_dist: float = 0.8,
     fuzzy_thick: float = 0.3,
-    ams_eco: bool = False,
+    fuzzy_noise: str = "classic",
+    fuzzy_scale: float = 1.0,
+    fuzzy_octaves: int = 4,
+    fuzzy_persistence: float = 0.5,
+    ams_eco: bool = True,
     brick_layers: bool = False,
     palette_colors: list[str] = None,
     assemble_parts: bool = False,
     part_extruders: list[int] = None,
+    fast_start: bool = False,
+    low_poop_start: bool = True,
+    quiet_mode: bool = False,
+    vent_after_sec: int = 0,
+    support_ironing: bool = None,
+    counterbore_bridging: str = None,
+    cooling_logic: str = "auto",
+    alternate_extra_wall: bool = None,
+    seam_away_overhangs: bool = True,
+    embed_wall_infill: bool = None,
 ) -> dict:
     if isinstance(input_files, (str, Path)):
         in_paths = [Path(input_files).resolve()]
@@ -761,11 +904,20 @@ def build_bambu_project(
             print(f"[!] Note: Live AMS telemetry unreachable ({ex}); using local profile '{material_name}'.")
 
     primary_ams = ams_slot_map.get(requested_slots[0]) if requested_slots else None
-    if primary_ams:
-        if "PETG" in primary_ams["material"].upper() and "pla" in material_name.lower():
-            material_name = "black_petg_hf_calibrated"
-        elif "PLA" in primary_ams["material"].upper() and "petg" in material_name.lower():
+    primary_ledger = spool_ledger.get_slot(requested_slots[0]) if (spool_ledger and requested_slots) else None
+    if material_name == "auto":
+        if primary_ledger and primary_ledger.get("profile"):
+            material_name = primary_ledger["profile"]
+            print(f"[*] Spool Ledger Auto-Profile (Slot {requested_slots[0]}): '{material_name}'")
+        elif primary_ams and "PLA" in primary_ams["material"].upper():
             material_name = "bambu_pla_basic"
+        else:
+            material_name = "black_petg_hf_calibrated"
+    elif primary_ams:
+        if "PETG" in primary_ams["material"].upper() and "pla" in material_name.lower():
+            material_name = primary_ledger["profile"] if (primary_ledger and "petg" in str(primary_ledger.get("profile", "")).lower()) else "black_petg_hf_calibrated"
+        elif "PLA" in primary_ams["material"].upper() and "petg" in material_name.lower():
+            material_name = primary_ledger["profile"] if (primary_ledger and "pla" in str(primary_ledger.get("profile", "")).lower()) else "bambu_pla_basic"
 
     slicing_plan = resolve_slicing_parameters(mode_key, material_name, primary_mesh, primary_dfm, nozzle_mm=nozzle_mm)
     if quality:
@@ -813,6 +965,7 @@ def build_bambu_project(
     cfg = dict(base_p1s_cfg)
     proc_diff = set()
     fil_diff = set()
+    mach_diff = set()
 
     base_fsg = cfg.get("filament_start_gcode", ["; filament start gcode"])
     base_fsg_str = base_fsg[0] if isinstance(base_fsg, list) and base_fsg else str(base_fsg)
@@ -829,8 +982,11 @@ def build_bambu_project(
     elif len(requested_slots) > 1:
         for s_idx in requested_slots[1:]:
             s_ams = ams_slot_map.get(s_idx)
+            s_led = spool_ledger.get_slot(s_idx) if spool_ledger else None
             s_mat = material_name
-            if s_ams:
+            if s_led and s_led.get("profile"):
+                s_mat = s_led["profile"]
+            elif s_ams:
                 if "PETG" in s_ams["material"].upper():
                     s_mat = "black_petg_hf_calibrated"
                 elif "PLA" in s_ams["material"].upper():
@@ -980,17 +1136,22 @@ def build_bambu_project(
     set_bambu_cfg(cfg, "process_settings_id", proc_id)
     set_bambu_cfg(cfg, "default_print_profile", proc_id)
 
+    effective_ams_eco = ams_eco and not dual_support_interface
+
     # Expand 1..N filament slot arrays cleanly
     _expand_filament_arrays(
         cfg,
         slot_metas,
         fil_diff,
-        ams_eco=ams_eco and not dual_support_interface,
+        ams_eco=effective_ams_eco,
         scarf_type=scarf_seam if scarf_seam != "off" else "none",
+        cooling_logic=cooling_logic,
     )
 
-    if ams_eco and not dual_support_interface:
+    if effective_ams_eco:
         set_bambu_cfg(cfg, "flush_into_infill", "1", proc_diff)
+        mach_diff.add("long_retractions_when_cut")
+        mach_diff.add("retraction_distances_when_cut")
 
     zhop_mm = primary_meta["zhop_mm"]
     raw_zhop_proc = str(nz_cfg.get("z_hop_type", ext_cfg.get("z_hop_type_06mm", "Slope Lift") if (is_06 and is_petg) else ext_cfg.get("process_z_hop_type", "Spiral Lift")))
@@ -1039,7 +1200,40 @@ def build_bambu_project(
         set_bambu_cfg(cfg, "fuzzy_skin", fuzzy_skin, proc_diff)
         set_bambu_cfg(cfg, "fuzzy_skin_point_distance", str(fuzzy_dist), proc_diff)
         set_bambu_cfg(cfg, "fuzzy_skin_thickness", str(fuzzy_thick), proc_diff)
+        set_bambu_cfg(cfg, "fuzzy_skin_noise_type", str(fuzzy_noise or "classic"), proc_diff)
+        set_bambu_cfg(cfg, "fuzzy_skin_scale", str(fuzzy_scale), proc_diff)
+        set_bambu_cfg(cfg, "fuzzy_skin_octaves", str(int(fuzzy_octaves)), proc_diff)
+        set_bambu_cfg(cfg, "fuzzy_skin_persistence", str(fuzzy_persistence), proc_diff)
+
+    # Bambu Studio 2.9+ Surface Quality & Structural Features
+    bs29_cfg = filament.get("bs29_features", {})
+    eff_seam_away = seam_away_overhangs if seam_away_overhangs is not None else bool(bs29_cfg.get("seam_placement_away_from_overhangs", True))
+    if eff_seam_away:
+        set_bambu_cfg(cfg, "seam_placement_away_from_overhangs", "1", proc_diff)
+
+    eff_cb = counterbore_bridging if counterbore_bridging is not None else str(bs29_cfg.get("counterbore_hole_bridging", "none"))
+    if eff_cb and eff_cb != "none":
+        set_bambu_cfg(cfg, "counterbore_hole_bridging", eff_cb, proc_diff)
+
+    eff_alt_wall = alternate_extra_wall if alternate_extra_wall is not None else bool(bs29_cfg.get("alternate_extra_wall", False))
+    if eff_alt_wall:
+        set_bambu_cfg(cfg, "alternate_extra_wall", "1", proc_diff)
+
+    eff_embed = embed_wall_infill if embed_wall_infill is not None else bool(bs29_cfg.get("embedding_wall_into_infill", False))
+    if eff_embed:
+        set_bambu_cfg(cfg, "embedding_wall_into_infill", "1", proc_diff)
+
+    eff_sup_iron = support_ironing if support_ironing is not None else bool(bs29_cfg.get("enable_support_ironing", False))
+    if eff_sup_iron and slicing_plan["enable_support"]:
+        set_bambu_cfg(cfg, "enable_support_ironing", "1", proc_diff)
+        set_bambu_cfg(cfg, "support_ironing_pattern", str(bs29_cfg.get("support_ironing_pattern", "zig-zag")), proc_diff)
+        set_bambu_cfg(cfg, "support_ironing_flow", str(bs29_cfg.get("support_ironing_flow", "10%")), proc_diff)
+        set_bambu_cfg(cfg, "support_ironing_spacing", str(bs29_cfg.get("support_ironing_spacing", "0.15")), proc_diff)
+        set_bambu_cfg(cfg, "support_ironing_speed", str(bs29_cfg.get("support_ironing_speed", "30")), proc_diff)
+        set_bambu_cfg(cfg, "support_ironing_inset", str(bs29_cfg.get("support_ironing_inset", "0")), proc_diff)
     set_bambu_cfg(cfg, "outer_wall_speed", str(nz_cfg.get("outer_wall_speed", "90" if (is_06 and is_petg) else slicing_plan["outer_wall_speed"])), proc_diff)
+    if "outer_wall_acceleration" in nz_cfg:
+        set_bambu_cfg(cfg, "outer_wall_acceleration", str(nz_cfg["outer_wall_acceleration"]), proc_diff)
     set_bambu_cfg(cfg, "inner_wall_speed", str(nz_cfg.get("inner_wall_speed", slicing_plan["inner_wall_speed"])), proc_diff)
     set_bambu_cfg(cfg, "sparse_infill_speed", str(nz_cfg.get("sparse_infill_speed", "145" if is_06 else "240")), proc_diff)
     set_bambu_cfg(cfg, "internal_solid_infill_speed", str(nz_cfg.get("internal_solid_infill_speed", "85" if is_06 else "220")), proc_diff)
@@ -1052,7 +1246,10 @@ def build_bambu_project(
     set_bambu_cfg(cfg, "elefant_foot_compensation", slicing_plan["elefant_foot_compensation"], proc_diff)
     set_bambu_cfg(cfg, "z_hop", zhop_mm, proc_diff)
     set_bambu_cfg(cfg, "z_hop_types", zhop_proc_type, proc_diff)
-    set_bambu_cfg(cfg, "reduce_infill_retraction", str(ext_cfg.get("reduce_infill_retraction", 0)), proc_diff)
+    reduce_infill_val = str(ext_cfg.get("reduce_infill_retraction", 0))
+    set_bambu_cfg(cfg, "reduce_infill_retraction", reduce_infill_val, proc_diff)
+    if reduce_infill_val == "0":
+        set_bambu_cfg(cfg, "reduce_infill_retraction_mode", "Disabled", proc_diff)
     set_bambu_cfg(cfg, "brim_type", slicing_plan["brim_type"], proc_diff)
     set_bambu_cfg(cfg, "brim_width", slicing_plan["brim_width"], proc_diff)
     set_bambu_cfg(cfg, "brim_object_gap", slicing_plan["brim_object_gap"], proc_diff)
@@ -1074,11 +1271,48 @@ def build_bambu_project(
         set_bambu_cfg(cfg, "support_interface_top_layers", "2", proc_diff)
         set_bambu_cfg(cfg, "support_interface_spacing", "0", proc_diff)
         set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
+        set_bambu_cfg(cfg, "prime_tower_line_ironing", "1", proc_diff)
+        set_bambu_cfg(cfg, "prime_tower_side_scrape", "1", proc_diff)
     else:
         set_bambu_cfg(cfg, "support_top_z_distance", slicing_plan["support_top_z_distance"], proc_diff)
 
     if color_swaps and len(slot_metas) > 1:
         set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
+
+    # Optional Fast-Start / Low-Poop Start G-code, Quiet/Night Mode & Post-Print Chamber Venting
+    if fast_start:
+        cfg["machine_start_gcode"] = apply_fast_start_gcode(cfg.get("machine_start_gcode", ""))
+        mach_diff.add("machine_start_gcode")
+        print("[*] Fast-Start G-code enabled (skipped redundant mech sweep & trimmed flush purge)")
+    elif low_poop_start:
+        cfg["machine_start_gcode"] = apply_low_poop_start_gcode(cfg.get("machine_start_gcode", ""))
+        mach_diff.add("machine_start_gcode")
+        print("[*] Low-Poop Start G-code enabled (30mm startup purge instead of 100mm)")
+
+    if quiet_mode:
+        set_bambu_cfg(cfg, "travel_speed", "300", proc_diff)
+        set_bambu_cfg(cfg, "default_acceleration", "4500", proc_diff)
+        set_bambu_cfg(cfg, "outer_wall_acceleration", "2500", proc_diff)
+        set_bambu_cfg(cfg, "inner_wall_acceleration", "3500", proc_diff)
+        set_bambu_cfg(cfg, "travel_acceleration", "4500", proc_diff)
+        set_bambu_cfg(cfg, "top_surface_acceleration", "2000", proc_diff)
+        exh_list = cfg.get("during_print_exhaust_fan_speed", [])
+        if isinstance(exh_list, list) and exh_list:
+            capped = [str(min(int(float(x)), 30)) if str(x).replace(".", "", 1).isdigit() else "30" for x in exh_list]
+            cfg["during_print_exhaust_fan_speed"] = capped
+            fil_diff.add("during_print_exhaust_fan_speed")
+        st_gc = str(cfg.get("machine_start_gcode", ""))
+        st_gc = re.sub(r"^M300\b.*$", "; muted M300 (quiet mode)", st_gc, flags=re.MULTILINE)
+        if "; QUIET_MODE_APPLIED" not in st_gc:
+            st_gc = "; QUIET_MODE_APPLIED\n" + st_gc
+        cfg["machine_start_gcode"] = st_gc
+        mach_diff.add("machine_start_gcode")
+        print("[*] Quiet / Night Mode enabled (travel<=300mm/s, accel<=4500mm/s^2, exhaust<=30%)")
+
+    if vent_after_sec and int(vent_after_sec) > 0:
+        cfg["machine_end_gcode"] = apply_post_print_venting(cfg.get("machine_end_gcode", ""), int(vent_after_sec))
+        mach_diff.add("machine_end_gcode")
+        print(f"[*] Post-Print Chamber Venting enabled ({int(vent_after_sec)}s @ 70% exhaust)")
 
     init_lh_val = float(slicing_plan["initial_layer_height"])
     lh_val_cfg = float(slicing_plan["layer_height"])
@@ -1137,7 +1371,7 @@ def build_bambu_project(
     cfg["different_settings_to_system"] = (
         [";".join(sorted(proc_diff))]
         + [";".join(sorted(fil_diff))] * len(slot_metas)
-        + [""]
+        + [";".join(sorted(mach_diff))]
     )
 
     plater_label = f"N{nozzle_mm:.1f} h{slicing_plan['layer_height']} {slicing_plan['wall_loops']}W - {model_name}"
@@ -1252,15 +1486,9 @@ def main():
     parser.add_argument("--prompt", help="Natural language prompt for intent inference", default=None)
     parser.add_argument(
         "--material",
-        choices=[
-            "black_petg_hf_calibrated",
-            "bambu_petg_hf",
-            "bambu_petg_basic",
-            "deeplee_petg_rapid",
-            "deeplee_pla_plus",
-            "bambu_pla_basic",
-        ],
+        choices=discover_material_choices(),
         default="black_petg_hf_calibrated",
+        help="Calibrated profile name/alias from profiles/*.json (or 'auto' to resolve from Spool Ledger / AMS)",
     )
     parser.add_argument("--nozzle", type=float, choices=[0.2, 0.4, 0.6, 0.8], default=0.4, help="P1S nozzle diameter in mm (0.2, 0.4, 0.6, or 0.8)")
     parser.add_argument("--quality", help="Override layer height (0.08, 0.12, 0.16, 0.20, 0.24)", default=None)
@@ -1281,9 +1509,40 @@ def main():
     parser.add_argument("--fuzzy-skin", choices=["none", "outer", "all"], default="none", help="Enable fuzzy skin texture")
     parser.add_argument("--fuzzy-dist", type=float, default=0.8, help="Fuzzy skin point distance (mm)")
     parser.add_argument("--fuzzy-thick", type=float, default=0.3, help="Fuzzy skin displacement thickness (mm)")
-    parser.add_argument("--ams-eco", action="store_true", help="Enable long retraction when cut (14mm), flush_into_infill, and 0.65 flush multiplier")
+    parser.add_argument(
+        "--fuzzy-noise",
+        choices=["classic", "perlin", "billow", "ridgedmulti", "voronoi", "ripple"],
+        default="classic",
+        help="Bambu Studio 2.9 procedural fuzzy skin noise algorithm",
+    )
+    parser.add_argument("--fuzzy-scale", type=float, default=1.0, help="Fuzzy skin noise scale")
+    parser.add_argument("--fuzzy-octaves", type=int, default=4, help="Fuzzy skin noise octaves")
+    parser.add_argument("--fuzzy-persistence", type=float, default=0.5, help="Fuzzy skin noise persistence")
+    parser.add_argument("--support-ironing", dest="support_ironing", action="store_true", default=None, help="Iron support interface top layers (Bambu Studio 2.9+)")
+    parser.add_argument("--no-support-ironing", dest="support_ironing", action="store_false", help="Disable support interface ironing")
+    parser.add_argument(
+        "--counterbore-bridging",
+        choices=["none", "partiallybridge", "sacrificiallayer"],
+        default=None,
+        help="Native Bambu Studio 2.8+ counterbore hole bridging mode",
+    )
+    parser.add_argument(
+        "--cooling-logic",
+        choices=["auto", "uniform_cooling", "consistent_surface"],
+        default="auto",
+        help="Filament slowdown cooling logic ('consistent_surface' eliminates sheen bands on Black PETG)",
+    )
+    parser.add_argument("--alternate-extra-wall", dest="alternate_extra_wall", action="store_true", default=None, help="Add alternating extra perimeter wall to lock walls into infill")
+    parser.add_argument("--embed-wall-infill", dest="embed_wall_infill", action="store_true", default=None, help="Embed inner wall into sparse infill for stronger shell bonding")
+    parser.add_argument("--no-seam-away-overhangs", dest="seam_away_overhangs", action="store_false", default=True, help="Allow Z-seams on overhang segments (default keeps seams away from overhangs)")
+    parser.add_argument("--ams-eco", dest="ams_eco", action="store_true", default=True, help="Enable long retraction when cut (14mm), flush_into_infill, and 0.65 flush multiplier (default: on)")
+    parser.add_argument("--no-ams-eco", dest="ams_eco", action="store_false", help="Disable AMS eco-flush / use stock 1.0 flush multiplier")
     parser.add_argument("--brick-layers", action="store_true", help="Prepare classic walls + disabled arc fitting for BrickLayers G-code post-processing")
     parser.add_argument("--assemble", action="store_true", help="Assemble multiple input meshes as sub-parts of one multi-extruder object")
+    parser.add_argument("--fast-start", action="store_true", help="Use optimized fast-start machine G-code (skips redundant mech sweep & trims flush)")
+    parser.add_argument("--no-low-poop", dest="low_poop_start", action="store_false", default=True, help="Keep stock 100mm startup poop purge")
+    parser.add_argument("--quiet", action="store_true", help="Enable Night/Quiet mode (reduced travel/accelerations & exhaust fan <= 30%%)")
+    parser.add_argument("--vent-after", type=int, default=0, help="Post-print chamber exhaust venting duration in seconds (e.g. 180)")
     args = parser.parse_args()
 
     parsed_swaps = None
@@ -1320,9 +1579,23 @@ def main():
         fuzzy_skin=args.fuzzy_skin,
         fuzzy_dist=args.fuzzy_dist,
         fuzzy_thick=args.fuzzy_thick,
+        fuzzy_noise=args.fuzzy_noise,
+        fuzzy_scale=args.fuzzy_scale,
+        fuzzy_octaves=args.fuzzy_octaves,
+        fuzzy_persistence=args.fuzzy_persistence,
         ams_eco=args.ams_eco,
         brick_layers=args.brick_layers,
         assemble_parts=args.assemble,
+        fast_start=args.fast_start,
+        low_poop_start=args.low_poop_start,
+        quiet_mode=args.quiet,
+        vent_after_sec=args.vent_after,
+        support_ironing=args.support_ironing,
+        counterbore_bridging=args.counterbore_bridging,
+        cooling_logic=args.cooling_logic,
+        alternate_extra_wall=args.alternate_extra_wall,
+        seam_away_overhangs=args.seam_away_overhangs,
+        embed_wall_infill=args.embed_wall_infill,
     )
 
 

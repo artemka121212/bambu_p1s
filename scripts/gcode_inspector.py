@@ -22,6 +22,8 @@ M620_RE = re.compile(r"^M620\s+S(\d+)A?", re.IGNORECASE)
 M620_11_RE = re.compile(r"^M620\.11\s+S1\b", re.IGNORECASE)
 M400_U1_RE = re.compile(r"^M400\s+U1\b", re.IGNORECASE)
 M106_P2_RE = re.compile(r"^M106\s+P2\s+S(\d+)", re.IGNORECASE)
+M104_109_RE = re.compile(r"^M10[49]\s+S([0-9]*\.?[0-9]+)", re.IGNORECASE)
+M140_190_RE = re.compile(r"^M1[49]0\s+S([0-9]*\.?[0-9]+)", re.IGNORECASE)
 G_MOVE_RE = re.compile(r"^G[01]\s+(.+)$")
 
 
@@ -92,6 +94,15 @@ def inspect_gcode(path_str: str, is_petg: bool = False) -> dict:
     long_retract_m620_11_count = 0
     ironing_detected = False
     brick_layers_detected = False
+    sine_infill_detected = False
+    zaa_detected = False
+    non_planar_ironing_detected = False
+    fast_start_detected = False
+    low_poop_start_detected = False
+    quiet_mode_detected = False
+    post_vent_detected = False
+    nozzle_temps_c = []
+    bed_temps_c = []
     bed_exclusion_violations = 0
     in_custom_gcode = False
 
@@ -104,6 +115,20 @@ def inspect_gcode(path_str: str, is_petg: bool = False) -> dict:
             low = line.lower()
             if low.startswith("; bricklayers_applied"):
                 brick_layers_detected = True
+            elif low.startswith("; sine_infill_applied"):
+                sine_infill_detected = True
+            elif low.startswith("; zaa_applied"):
+                zaa_detected = True
+            elif low.startswith("; non_planar_ironing_applied"):
+                non_planar_ironing_detected = True
+            elif low.startswith("; fast_start_applied"):
+                fast_start_detected = True
+            elif low.startswith("; low_poop_start_applied"):
+                low_poop_start_detected = True
+            elif low.startswith("; quiet_mode_applied"):
+                quiet_mode_detected = True
+            elif low.startswith("; post_print_vent_applied"):
+                post_vent_detected = True
             elif low.startswith("; z_height:"):
                 try:
                     curr_z = float(line.split(":", 1)[1].strip())
@@ -164,6 +189,19 @@ def inspect_gcode(path_str: str, is_petg: bool = False) -> dict:
             if pwm > aux_fan_max_pwm:
                 aux_fan_max_pwm = pwm
 
+        m_noz = M104_109_RE.match(code)
+        if m_noz:
+            tv = int(round(float(m_noz.group(1))))
+            if (in_body and tv > 0) or (not in_body and tv >= 170):
+                if tv not in nozzle_temps_c:
+                    nozzle_temps_c.append(tv)
+
+        m_bed = M140_190_RE.match(code)
+        if m_bed:
+            bv = int(round(float(m_bed.group(1))))
+            if bv > 0 and bv not in bed_temps_c:
+                bed_temps_c.append(bv)
+
         gm = G_MOVE_RE.match(code)
         if gm:
             nx, ny, nz, ne, nf = _parse_move_coords(gm.group(1))
@@ -219,6 +257,15 @@ def inspect_gcode(path_str: str, is_petg: bool = False) -> dict:
         "pause_z_heights": pause_z_heights,
         "ironing_detected": ironing_detected,
         "brick_layers_detected": brick_layers_detected,
+        "sine_infill_detected": sine_infill_detected,
+        "zaa_detected": zaa_detected,
+        "non_planar_ironing_detected": non_planar_ironing_detected,
+        "fast_start_detected": fast_start_detected,
+        "low_poop_start_detected": low_poop_start_detected,
+        "quiet_mode_detected": quiet_mode_detected,
+        "post_vent_detected": post_vent_detected,
+        "nozzle_temps_c": nozzle_temps_c,
+        "bed_temps_c": bed_temps_c,
         "bed_exclusion_violations": bed_exclusion_violations,
         "aux_fan_max_pwm": aux_fan_max_pwm,
         "short_layers_under_5s": short_layers_under_5s,
@@ -245,7 +292,12 @@ def main():
         print(f"M900 PA Values:     {res['m900_pa_values'] or 'None found'}")
         print(f"AMS Filament Swaps: {res['filament_swaps']} (LongRetract M620.11={res['long_retract_m620_11_count']})")
         print(f"Pauses (M400 U1):   {res['pause_z_heights'] or 'None'}")
-        print(f"Ironing / Brick:    Ironing={res['ironing_detected']} | BrickLayers={res['brick_layers_detected']}")
+        print(
+            f"Post-Process:       Ironing={res['ironing_detected']} | BrickLayers={res['brick_layers_detected']} "
+            f"| SineInfill={res['sine_infill_detected']} | ZAA={res['zaa_detected']} | NPIron={res['non_planar_ironing_detected']}"
+        )
+        print(f"Modes (G-code):     FastStart={res['fast_start_detected']} | LowPoopStart={res['low_poop_start_detected']} | Quiet={res['quiet_mode_detected']} | PostVent={res['post_vent_detected']}")
+        print(f"Temps (Noz/Bed °C): Nozzle={res['nozzle_temps_c'] or 'N/A'} | Bed={res['bed_temps_c'] or 'N/A'}")
         print(f"Cutter Zone (18x28):{res['bed_exclusion_violations']} violation(s)")
         print(f"Aux Fan Max PWM:    {res['aux_fan_max_pwm']} / 255")
         print(f"Short Layers <5s:   {res['short_layers_under_5s']}")

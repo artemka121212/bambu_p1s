@@ -31,13 +31,18 @@ Builds a single, production-ready `.3mf` in `output\` via [bambu_project_builder
    # Multi-object AMS color assignment & print-by-object:
    python scripts\bambu_project_builder.py "body.stl" "inlay.stl" --ams-slots 1 2 --print-sequence by-object --out "multi.3mf"
 
-   # Embedded magnet/nut pause (M400 U1), Scarf Seam, Top Ironing & AMS Eco-Flush:
-   python scripts\bambu_project_builder.py "case.step" --pause-at-z 4.0 --scarf-seam contour --ironing topmost --ams-eco
+   # Embedded magnet/nut pause (M400 U1), Scarf Seam, Top Ironing, Bambu Studio 2.9+ features (Perlin fuzzy skin, counterbore bridging, support ironing, consistent_surface cooling, alternating extra wall):
+   python scripts\bambu_project_builder.py "case.step" --material petg_rapid_bs29 --pause-at-z 4.0 --scarf-seam contour --ironing topmost --support-ironing --counterbore-bridging partiallybridge --alternate-extra-wall --fuzzy-skin outer --fuzzy-noise perlin
 
-   # Height-triggered color swaps & BrickLayers prep + post-processing:
+   # Height-triggered color swaps & G-code post-processing (BrickLayers + Sine-Wave Infill, ZAA, Non-Planar Ironing, Layer Rescue):
    python scripts\bambu_project_builder.py "bracket.step" --brick-layers --color-swap 2.0:2 4.0:3
-   python scripts\gcode_postprocess.py brick-layers "output\bracket.gcode.3mf"
+   python scripts\gcode_postprocess.py brick-layers "output\bracket.gcode.3mf" --sine-infill
+   python scripts\gcode_postprocess.py zaa "output\bracket.gcode.3mf"
+   python scripts\gcode_postprocess.py non-planar-ironing "output\bracket.gcode.3mf"
    python scripts\gcode_postprocess.py layer-rescue "output\bracket.gcode.3mf" --resume-z 12.4
+
+   # Fast-Start (rapid tests/coupons), Quiet/Night Mode, Post-Print Chamber Venting & Spool Ledger auto-profile:
+   python scripts\bambu_project_builder.py "coupon.stl" --material auto --ams-slot 1 --fast-start --quiet --vent-after 180
    ```
 
 ## Built-In Engineering Safeguards

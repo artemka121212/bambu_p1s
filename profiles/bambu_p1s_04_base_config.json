@@ -7,6 +7,7 @@
   "additional_cooling_fan_speed": [
     "70"
   ],
+  "alternate_extra_wall": "0",
   "apply_scarf_seam_on_circles": "1",
   "apply_top_surface_compensation": "0",
   "auto_disable_filter_on_overheat": "0",
@@ -20,12 +21,19 @@
     "18x28",
     "0x28"
   ],
+  "bed_temperature": [
+    "55"
+  ],
   "bed_temperature_formula": "by_first_filament",
+  "bed_temperature_initial_layer": [
+    "55"
+  ],
   "before_layer_change_gcode": "",
   "best_object_pos": "0.5,0.5",
   "bottom_color_penetration_layers": "3",
   "bottom_shell_layers": "4",
   "bottom_shell_thickness": "0",
+  "bottom_surface_density": "100%",
   "bottom_surface_pattern": "monotonic",
   "bridge_angle": "0",
   "bridge_flow": "1",
@@ -45,6 +53,9 @@
   "circle_compensation_speed": [
     "200"
   ],
+  "close_additional_fan_first_x_layers": [
+    "1"
+  ],
   "close_fan_the_first_x_layers": [
     "1"
   ],
@@ -58,6 +69,12 @@
     "35"
   ],
   "cooling_filter_enabled": "0",
+  "cooling_perimeter_transition_distance": [
+    "10"
+  ],
+  "cooling_slowdown_logic": [
+    "uniform_cooling"
+  ],
   "counter_coef_1": [
     "0"
   ],
@@ -73,6 +90,8 @@
   "counter_limit_min": [
     "-0.035"
   ],
+  "counterbore_hole_bridging": "none",
+  "cross_part_color_penetration": "1",
   "curr_bed_type": "Textured PEI Plate",
   "default_acceleration": [
     "10000",
@@ -131,6 +150,7 @@
   ],
   "enable_prime_tower": "1",
   "enable_support": "0",
+  "enable_support_ironing": "0",
   "enable_wrapping_detection": "0",
   "enforce_support_layers": "0",
   "eng_plate_temp": [
@@ -186,11 +206,17 @@
   "filament_adhesiveness_category": [
     "100"
   ],
+  "filament_bridge_speed": [
+    "25"
+  ],
   "filament_change_length": [
     "10"
   ],
   "filament_change_length_nc": [
     "10"
+  ],
+  "filament_colors": [
+    "#6FCAEF"
   ],
   "filament_colour": [
     "#6FCAEF"
@@ -212,8 +238,26 @@
     "nil",
     "40"
   ],
+  "filament_dev_ams_drying_heat_distortion_temperature": [
+    "0"
+  ],
+  "filament_dev_ams_drying_temperature": [
+    "0"
+  ],
+  "filament_dev_ams_drying_time": [
+    "0"
+  ],
+  "filament_dev_drying_cooling_temperature": [
+    "0"
+  ],
+  "filament_dev_drying_softening_temperature": [
+    "0"
+  ],
   "filament_diameter": [
     "1.75"
+  ],
+  "filament_enable_overhang_speed": [
+    "1"
   ],
   "filament_end_gcode": [
     "; filament end gcode \n\n"
@@ -409,7 +453,13 @@
     "0"
   ],
   "fuzzy_skin": "none",
+  "fuzzy_skin_first_layer": "0",
+  "fuzzy_skin_mode": "displacement",
+  "fuzzy_skin_noise_type": "classic",
+  "fuzzy_skin_octaves": "4",
+  "fuzzy_skin_persistence": "0.5",
   "fuzzy_skin_point_distance": "0.8",
+  "fuzzy_skin_scale": "1",
   "fuzzy_skin_thickness": "0.3",
   "gap_infill_speed": [
     "230",
@@ -470,6 +520,7 @@
     "500"
   ],
   "initial_layer_flow_ratio": "1",
+  "initial_layer_infill_line_width": "0",
   "initial_layer_infill_speed": [
     "105",
     "105"
@@ -648,6 +699,7 @@
   "minimum_sparse_infill_area": "15",
   "mmu_segmented_region_interlocking_depth": "0",
   "mmu_segmented_region_max_width": "0",
+  "monotonic_travel_into_wall": "0%",
   "name": "project_settings",
   "no_slow_down_for_cooling_on_outwalls": [
     "0"
@@ -744,11 +796,21 @@
   "prime_tower_fillet_wall": "1",
   "prime_tower_flat_ironing": "0",
   "prime_tower_infill_gap": "150%",
+  "prime_tower_ironing_speed": "10",
   "prime_tower_lift_height": "-1",
   "prime_tower_lift_speed": "90",
+  "prime_tower_line_ironing": "1",
   "prime_tower_max_speed": "90",
   "prime_tower_rib_wall": "1",
   "prime_tower_rib_width": "8",
+  "prime_tower_side_scrape": "0",
+  "prime_tower_side_scrape_along_length": "2",
+  "prime_tower_side_scrape_face": "front_back",
+  "prime_tower_side_scrape_height": "1.5",
+  "prime_tower_side_scrape_length": "2",
+  "prime_tower_side_scrape_point_spacing": "1",
+  "prime_tower_side_scrape_speed": "1400",
+  "prime_tower_side_scrape_wall_gap": "0.2",
   "prime_tower_skip_points": "1",
   "prime_tower_width": "35",
   "prime_volume_mode": "Default",
@@ -794,6 +856,7 @@
   "printhost_ssl_ignore_revoke": "0",
   "printing_by_object_gcode": "",
   "process_notes": "",
+  "process_settings_id": "0.20mm Standard @BBL P1P",
   "raft_contact_distance": "0.1",
   "raft_expansion": "1.5",
   "raft_first_layer_density": "90%",
@@ -804,6 +867,7 @@
     "1"
   ],
   "reduce_infill_retraction": "1",
+  "reduce_infill_retraction_mode": "Auto",
   "required_nozzle_HRC": [
     "3"
   ],
@@ -859,6 +923,7 @@
   "role_base_wipe_speed": "1",
   "scan_first_layer": "0",
   "scarf_angle_threshold": "155",
+  "seam_embedded_headroom": "0",
   "seam_gap": "15%",
   "seam_placement_away_from_overhangs": "0",
   "seam_position": "back",
@@ -948,6 +1013,7 @@
     "30x-3",
     "54x245"
   ],
+  "sub_top_surface_pattern": "monotonic",
   "supertack_plate_temp": [
     "45"
   ],
@@ -964,6 +1030,7 @@
   "support_cooling_filter": "0",
   "support_critical_regions_only": "0",
   "support_expansion": "0",
+  "support_fast_purge_mode": "0",
   "support_filament": "0",
   "support_interface_bottom_layers": "2",
   "support_interface_filament": "0",
@@ -976,6 +1043,12 @@
     "80"
   ],
   "support_interface_top_layers": "2",
+  "support_ironing_direction": "0",
+  "support_ironing_flow": "10%",
+  "support_ironing_inset": "0",
+  "support_ironing_pattern": "zig-zag",
+  "support_ironing_spacing": "0.15",
+  "support_ironing_speed": "30",
   "support_line_width": "0.42",
   "support_object_first_layer_gap": "0.2",
   "support_object_skip_flush": "0",
@@ -1017,6 +1090,7 @@
     "2000",
     "2000"
   ],
+  "top_surface_density": "100%",
   "top_surface_jerk": "9",
   "top_surface_line_width": "0.45",
   "top_surface_pattern": "monotonicline",
@@ -1042,6 +1116,7 @@
   "tree_support_branch_diameter": "2",
   "tree_support_branch_diameter_angle": "5",
   "tree_support_branch_distance": "5",
+  "tree_support_tip_diameter": "0.8",
   "tree_support_wall_count": "-1",
   "upward_compatible_machine": [
     "Bambu Lab P1P 0.4 nozzle",
@@ -1057,7 +1132,7 @@
   ],
   "use_firmware_retraction": "0",
   "use_relative_e_distances": "1",
-  "version": "02.04.00.70",
+  "version": "02.09.02.65",
   "vertical_shell_speed": [
     "80%",
     "80%"
@@ -1104,15 +1179,5 @@
   "z_hop_types": [
     "Auto Lift",
     "Auto Lift"
-  ],
-  "process_settings_id": "0.20mm Standard @BBL P1P",
-  "filament_colors": [
-    "#6FCAEF"
-  ],
-  "bed_temperature": [
-    "55"
-  ],
-  "bed_temperature_initial_layer": [
-    "55"
   ]
 }
