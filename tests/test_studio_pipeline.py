@@ -13,6 +13,7 @@ Covers:
 
 import hashlib
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -200,7 +201,7 @@ def test_gcode_postprocessors_and_md5_sync(tmp_path):
     assert r_brick["sine_infill_moves"] > 0
     with zipfile.ZipFile(out_brick, "r") as zf:
         gc = zf.read("Metadata/plate_1.gcode")
-        assert hashlib.md5(gc).hexdigest() == zf.read("Metadata/plate_1.gcode.md5").decode("ascii")
+        assert hashlib.md5(gc).hexdigest().upper() == zf.read("Metadata/plate_1.gcode.md5").decode("ascii")
     aud = gcode_inspector.inspect_gcode(str(out_brick), is_petg=True)
     assert aud["passed_gcode_audit"] is True
     assert aud["brick_layers_detected"] is True
@@ -231,7 +232,9 @@ def test_gcode_postprocessors_and_md5_sync(tmp_path):
     with zipfile.ZipFile(out_rescue, "r") as zf:
         txt = zf.read("Metadata/plate_1.gcode").decode("utf-8")
     assert "G28 X Y" in txt
-    assert "\nG29" not in txt
+    assert not re.search(r"(?m)^G29(?:\s|$)", txt)
+    assert "G29.2 S1" in txt
+    assert "X10 Y10" not in txt
 
     # 5. Pause injection + Fuzzy band
     out_pause = tmp_path / "sample_pause.gcode.3mf"

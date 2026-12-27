@@ -2,18 +2,45 @@
 Smart Auto-Orientation Engine for 3D Printing (Bambu Lab P1S)
 -------------------------------------------------------------
 Determines physically optimal print orientation on Textured PEI:
-1. Enforces 256 x 256 x 256 mm build volume limits on every candidate!
-2. Evaluates true bed contact area (Z=0 adhesion footprint) — never balances parts on a single vertex!
-3. Protects hollow open-top cups/containers & vertical cylindrical threads from upside-down or sideways flips!
-4. Penalizes overhang area (>45°) AND high slenderness ratios (tall CoreXY wobble).
+1. Enforces real P1S build envelope (256 x 256 x 250 mm printable height) + 45-deg diagonal test!
+2. Evaluates strict Z=0 bed contact (<=0.15 mm off bed, <=16 deg tilt) AND CoG support-hull stability!
+3. Protects hollow open-top cups/containers & vertical cylindrical threads from upside-down flips!
+4. Uses exact overhang angle math (-sin(overhang_deg)) and area-weighted subsampling on dense meshes.
 """
 
-import sys
-import os
+from __future__ import annotations
+
 import argparse
+from pathlib import Path
+
 import numpy as np
+from scipy.spatial import ConvexHull
 import trimesh
+
 from dfm_validator import BAMBU_MAX_X, BAMBU_MAX_Y, BAMBU_MAX_Z, analyze_z_cavities
+from printer_profiles import get_envelope, get_printer_spec, normalize_printer_key
+
+# P1S printable_height in Bambu Studio base config is 250 mm (even if frame travel is 256 mm)
+P1S_PRINTABLE_Z = min(float(BAMBU_MAX_Z), 250.0)
+
+
+def _cog_outside_base_penalty(rot_v: np.ndarray, faces: np.ndarray, bed_mask: np.ndarray, com_rot: np.ndarray) -> float:
+    """Returns a heavy stability penalty if rotated Center of Mass projects outside the bed contact polygon."""
+    if not np.any(bed_mask):
+        return 4000.0
+    base_pts = rot_v[faces[bed_mask]].reshape(-1, 3)[:, :2]
+    if len(base_pts) < 3:
+        return 3000.0
+    try:
+        hull = ConvexHull(base_pts)
+    except Exception:
+        return 2500.0
+    # Hull equations: A*x + b <= 0 inside; positive value = distance outside hull
+    signed = hull.equations[:, :2] @ com_rot[:2] + hull.equations[:, 2]
+    max_out = float(np.max(signed))
+    if max_out > 0.0:
+        return 1500.0 + max_out * 250.0
+    return 0.0
 
 
 def score_candidate_fast(
@@ -22,44 +49,73 @@ def score_candidate_fast(
     normals: np.ndarray,
     areas: np.ndarray,
     R: np.ndarray,
-    overhang_threshold_deg: float = 45.0
+    overhang_threshold_deg: float = 45.0,
+    center_of_mass: np.ndarray | None = None,
+    max_x: float = BAMBU_MAX_X,
+    max_y: float = BAMBU_MAX_Y,
+    max_z: float = P1S_PRINTABLE_Z,
+    has_cutter_zone: bool = True,
 ) -> dict:
     """
-    Exact vectorized orientation scorer (evaluates full bed contact, overhangs,
-    256mm bed envelope, and CoreXY slenderness in ~1.5ms per candidate).
+    Vectorized orientation scorer evaluating printer printable envelope (P1S or X2D),
+    strict bed contact, CoG stability, overhang area (-sin(deg)), and CoreXY slenderness.
     """
     rot_v = vertices @ R.T
     vmin = rot_v.min(axis=0)
     vmax = rot_v.max(axis=0)
     extents = vmax - vmin
 
-    if extents[0] > BAMBU_MAX_X or extents[1] > BAMBU_MAX_Y or extents[2] > BAMBU_MAX_Z:
-        return {"valid": False, "cost": 1e12, "overhang_area": 1e9, "bed_area": 0.0, "height": float(extents[2])}
+    if extents[0] > max_x or extents[1] > max_y or extents[2] > max_z:
+        return {
+            "valid": False,
+            "cost": 1e12,
+            "overhang_area": 1e9,
+            "bed_area": 0.0,
+            "height": float(extents[2]),
+            "slenderness": 99.0,
+        }
 
     rot_normals = normals @ R.T
     z_min = vmin[2]
-
-    # Face Z centroids
     face_z = rot_v[faces, 2].mean(axis=1)
 
-    # Bed contact patch: faces within 0.35mm of Z_min pointing downward (-Z)
-    bed_mask = (face_z < (z_min + 0.35)) & (rot_normals[:, 2] < -0.90)
+    # Strict bed contact: faces within 0.15 mm of Z_min pointing almost straight down (<=16 deg)
+    bed_mask = (face_z < (z_min + 0.15)) & (rot_normals[:, 2] < -0.96)
     bed_area = float(np.sum(areas[bed_mask]))
 
-    # Overhang faces (>threshold downward, excluding bed contact layer)
-    cos_thresh = -np.cos(np.radians(overhang_threshold_deg))
-    ovh_mask = (face_z > (z_min + 0.55)) & (rot_normals[:, 2] < cos_thresh)
+    # Overhang angle theta from vertical => downward normal z < -sin(theta)
+    sin_thresh = -float(np.sin(np.radians(overhang_threshold_deg)))
+    ovh_mask = (face_z > (z_min + 0.45)) & (rot_normals[:, 2] < sin_thresh)
     overhang_area = float(np.sum(areas[ovh_mask]))
 
     height = float(extents[2])
-    min_xy = max(min(float(extents[0]), float(extents[1])), 2.0)
-    slenderness = height / min_xy
+    if np.any(bed_mask):
+        base_xy = rot_v[faces[bed_mask]].reshape(-1, 3)[:, :2]
+        base_span = base_xy.max(axis=0) - base_xy.min(axis=0)
+        min_base = max(float(min(base_span[0], base_span[1])), 2.0)
+    else:
+        min_base = 2.0
+    slenderness = height / min_base
 
-    # Strongly penalize zero/tiny bed contact (< 25 mm^2 = resting on point/edge!)
     tiny_base_penalty = 5000.0 if bed_area < 25.0 else 0.0
     slender_penalty = max(0.0, slenderness - 2.2) * 180.0
+    cog_penalty = 0.0
+    if center_of_mass is not None:
+        com_rot = center_of_mass @ R.T
+        cog_penalty = _cog_outside_base_penalty(rot_v, faces, bed_mask, com_rot)
 
-    cost = (overhang_area * 2.4) - (bed_area * 1.6) + (height * 0.45) + slender_penalty + tiny_base_penalty
+    # Front-left cutter zone footprint penalty on P1S if part is huge (>220x200 centered)
+    cutter_penalty = 300.0 if (has_cutter_zone and extents[0] > 220.0 and extents[1] > 200.0) else 0.0
+
+    cost = (
+        (overhang_area * 2.4)
+        - (bed_area * 1.6)
+        + (height * 0.45)
+        + slender_penalty
+        + tiny_base_penalty
+        + cog_penalty
+        + cutter_penalty
+    )
 
     return {
         "valid": True,
@@ -67,57 +123,106 @@ def score_candidate_fast(
         "overhang_area": overhang_area,
         "bed_area": bed_area,
         "height": height,
-        "slenderness": round(slenderness, 2)
+        "slenderness": round(slenderness, 2),
     }
 
 
-def find_optimal_orientation(mesh: trimesh.Trimesh, mode: str = "auto", lock_z_axis: bool = False, verbose: bool = True) -> dict:
+def _build_unique_orthogonal_candidates() -> list[tuple[str, np.ndarray]]:
+    """6 unique face-down orientations x rz in (0, 45) for square-bed & diagonal fit without redundant Z spins."""
+    base_axes = [
+        ("Upright (+Z)", (0, 0)),
+        ("Inverted (-Z)", (180, 0)),
+        ("Tilt X +90", (90, 0)),
+        ("Tilt X -90", (270, 0)),
+        ("Tilt Y +90", (0, 90)),
+        ("Tilt Y -90", (0, 270)),
+    ]
+    out: list[tuple[str, np.ndarray]] = []
+    for label, (rx, ry) in base_axes:
+        for rz in (0, 45):
+            T = trimesh.transformations.euler_matrix(
+                np.radians(rx), np.radians(ry), np.radians(rz), axes="sxyz"
+            )
+            tag = label if rz == 0 else f"{label} Diag45"
+            out.append((tag, T))
+    return out
+
+
+def find_optimal_orientation(
+    mesh: trimesh.Trimesh,
+    mode: str = "auto",
+    lock_z_axis: bool = False,
+    verbose: bool = True,
+    printer: str = None,
+    dual_nozzle: bool = False,
+) -> dict:
     """
-    Finds optimal orientation while respecting functional hollow containers and flat pedestals.
+    Finds optimal orientation while respecting functional hollow containers, flat pedestals,
+    target printer build envelope (P1S or X2D single/dual nozzle), and CoG tipping stability.
     """
-    # Check if part is already an upright open-top cup/container with a solid flat base
+    printer_key = normalize_printer_key(printer)
+    spec = get_printer_spec(printer_key)
+    max_x, max_y, max_z = get_envelope(printer_key, dual_nozzle=dual_nozzle)
+    has_cutter = spec.get("cutter_exclude_xy") is not None
+
+    com = np.asarray(mesh.center_mass if mesh.is_watertight else mesh.centroid, dtype=float)
     cav_info = analyze_z_cavities(mesh, num_slices=25)
     identity_R = np.eye(3)
-    init_metrics = score_candidate_fast(mesh.vertices, mesh.faces, mesh.face_normals, mesh.area_faces, identity_R)
+    init_metrics = score_candidate_fast(
+        mesh.vertices, mesh.faces, mesh.face_normals, mesh.area_faces, identity_R,
+        center_of_mass=com, max_x=max_x, max_y=max_y, max_z=max_z, has_cutter_zone=has_cutter,
+    )
 
-    if lock_z_axis or (cav_info.get("is_open_top_container") and init_metrics["bed_area"] > 60.0 and init_metrics["valid"]):
+    if lock_z_axis:
+        if not init_metrics["valid"]:
+            raise ValueError(
+                f"Part exceeds {spec['display_name']} printable envelope ({max_x:.1f}x{max_y:.0f}x{max_z:.0f} mm) "
+                f"with --lock-z active: extents={np.round(mesh.extents, 2).tolist()}"
+            )
         if verbose:
-            reason = "User --lock-z-axis" if lock_z_axis else "Detected upright open-top hollow container/cup (preventing upside-down/sideways flip)"
-            print(f"[*] Orientation Z-Axis Preserved: {reason}")
+            print("[*] Orientation Z-Axis Preserved: User --lock-z")
         m_best = mesh.copy()
         m_best.apply_translation([0, 0, -m_best.bounds[0][2]])
         return {
+            "valid": True,
             "desc": "Upright Z-Locked (Cavity/Thread Axis Protected)",
             "cost": init_metrics["cost"],
             "overhang_area": init_metrics["overhang_area"],
             "bed_area": init_metrics["bed_area"],
             "height": init_metrics["height"],
             "matrix": np.eye(4),
-            "mesh": m_best
+            "mesh": m_best,
         }
 
-    candidates = []
+    if cav_info.get("is_open_top_container") and init_metrics["bed_area"] > 60.0 and init_metrics["valid"]:
+        if verbose:
+            print("[*] Orientation Z-Axis Preserved: Upright open-top hollow container/cup")
+        m_best = mesh.copy()
+        m_best.apply_translation([0, 0, -m_best.bounds[0][2]])
+        return {
+            "valid": True,
+            "desc": "Upright Z-Locked (Open-Top Container Protected)",
+            "cost": init_metrics["cost"],
+            "overhang_area": init_metrics["overhang_area"],
+            "bed_area": init_metrics["bed_area"],
+            "height": init_metrics["height"],
+            "matrix": np.eye(4),
+            "mesh": m_best,
+        }
+
+    candidates: list[tuple[str, np.ndarray]] = []
     if mode.lower() in ["aesthetic", "figurine", "organic"]:
-        # Always include upright pose first; if model already has a large flat pedestal (>150mm^2),
-        # only test gentle tilts if upright overhangs are severe!
         candidates.append(("Upright Natural Pose (0 deg)", np.eye(4)))
-        if init_metrics["bed_area"] < 150.0 or init_metrics["overhang_area"] > 400.0:
-            for p in [-30, -20, -10, 10, 20, 30]:
-                for r in [-15, 0, 15]:
+        if not init_metrics["valid"] or init_metrics["bed_area"] < 150.0 or init_metrics["overhang_area"] > 400.0:
+            for p in (-30, -20, -10, 10, 20, 30):
+                for r in (-15, 0, 15):
                     T = trimesh.transformations.euler_matrix(np.radians(p), np.radians(r), 0.0)
                     candidates.append((f"Figurine Tilt Pitch={p}deg Roll={r}deg", T))
     else:
-        # 1. Orthogonal rotations (preferring identity 0,0,0 on ties)
-        for rx in [0, 90, 180, 270]:
-            for ry in [0, 90, 180, 270]:
-                for rz in [0, 90]:
-                    T = trimesh.transformations.euler_matrix(np.radians(rx), np.radians(ry), np.radians(rz))
-                    candidates.append((f"Orthogonal rx={rx} ry={ry} rz={rz}", T))
-
-        # 2. Largest planar convex hull facets (great for angled brackets/adapters)
+        candidates.extend(_build_unique_orthogonal_candidates())
         try:
             hull = mesh.convex_hull
-            facet_areas = [np.sum(hull.area_faces[f]) for f in hull.facets]
+            facet_areas = [float(np.sum(hull.area_faces[f])) for f in hull.facets]
             top_facet_indices = np.argsort(facet_areas)[::-1][:10]
             for idx in top_facet_indices:
                 normal = hull.facets_normal[idx]
@@ -126,13 +231,22 @@ def find_optimal_orientation(mesh: trimesh.Trimesh, mode: str = "auto", lock_z_a
         except Exception:
             pass
 
-    # Subsample vertices/faces ONLY if mesh is ultra-dense (>120k faces) to stay <50ms
+    # Area-weighted subsampling on ultra-dense meshes (>120k faces) so large flat CAD bases are never dropped
     if len(mesh.faces) > 120000:
         rng = np.random.default_rng(0)
-        f_idx = rng.choice(len(mesh.faces), size=60000, replace=False)
+        area_arr = np.asarray(mesh.area_faces, dtype=float)
+        # Always keep top 5,000 largest faces + random sample of the rest
+        top_k = 5000
+        order = np.argsort(area_arr)[::-1]
+        keep_top = order[:top_k]
+        rest = order[top_k:]
+        rem_n = min(55000, len(rest))
+        sampled_rest = rng.choice(rest, size=rem_n, replace=False)
+        f_idx = np.concatenate([keep_top, sampled_rest])
         eval_faces = mesh.faces[f_idx]
         eval_normals = mesh.face_normals[f_idx]
-        eval_areas = mesh.area_faces[f_idx] * (len(mesh.faces) / 60000.0)
+        scale_rest = len(rest) / max(rem_n, 1)
+        eval_areas = np.concatenate([area_arr[keep_top], area_arr[sampled_rest] * scale_rest])
     else:
         eval_faces = mesh.faces
         eval_normals = mesh.face_normals
@@ -141,19 +255,30 @@ def find_optimal_orientation(mesh: trimesh.Trimesh, mode: str = "auto", lock_z_a
     best = None
     for desc, T in candidates:
         R = T[:3, :3]
-        sc = score_candidate_fast(mesh.vertices, eval_faces, eval_normals, eval_areas, R)
-        # Slight tie-breaker bonus (-5.0) for keeping original author CAD orientation (0,0,0)
+        sc = score_candidate_fast(
+            mesh.vertices, eval_faces, eval_normals, eval_areas, R,
+            center_of_mass=com, max_x=max_x, max_y=max_y, max_z=max_z, has_cutter_zone=has_cutter,
+        )
+        if not sc["valid"]:
+            continue
         effective_cost = sc["cost"] - (5.0 if np.allclose(R, np.eye(3)) else 0.0)
         if best is None or effective_cost < best["effective_cost"]:
             best = {
+                "valid": True,
                 "desc": desc,
                 "cost": sc["cost"],
                 "effective_cost": effective_cost,
                 "overhang_area": sc["overhang_area"],
                 "bed_area": sc["bed_area"],
                 "height": sc["height"],
-                "matrix": T
+                "matrix": T,
             }
+
+    if best is None:
+        raise ValueError(
+            f"No valid orientation fits inside {spec['display_name']} printable envelope "
+            f"({max_x:.1f}x{max_y:.0f}x{max_z:.0f} mm). Split the part via assembly_core.py first."
+        )
 
     m_best = mesh.copy()
     m_best.apply_transform(best["matrix"])
@@ -163,37 +288,59 @@ def find_optimal_orientation(mesh: trimesh.Trimesh, mode: str = "auto", lock_z_a
 
     if verbose:
         print(f"[*] Optimal Orientation Selected: {best['desc']}")
-        print(f"    - Overhang Area (>45°): {best['overhang_area']:.1f} mm²")
-        print(f"    - Bed Contact (Z=0):    {best['bed_area']:.1f} mm²")
-        print(f"    - Part Height (Z):      {best['height']:.1f} mm")
+        print(f"    - Overhang Area (>45 deg): {best['overhang_area']:.1f} mm2")
+        print(f"    - Bed Contact (Z=0):       {best['bed_area']:.1f} mm2")
+        print(f"    - Part Height (Z):         {best['height']:.1f} mm")
 
     return best
 
 
-def auto_orient_and_save(input_path: str, output_path: str = None, mode: str = "auto", lock_z_axis: bool = False):
-    """Loads mesh, computes best orientation, grounds Z=0, centers XY, and saves."""
-    mesh = trimesh.load(input_path, force="mesh")
-    res = find_optimal_orientation(mesh, mode=mode, lock_z_axis=lock_z_axis)
+def auto_orient_and_save(
+    input_path: str,
+    output_path: str = None,
+    mode: str = "auto",
+    lock_z_axis: bool = False,
+    in_place: bool = False,
+    printer: str = None,
+    dual_nozzle: bool = False,
+):
+    """Loads mesh, computes best orientation, grounds Z=0, centers XY, and saves safely."""
+    loaded = trimesh.load(input_path)
+    if isinstance(loaded, trimesh.Scene):
+        mesh = loaded.to_geometry() if hasattr(loaded, "to_geometry") else trimesh.util.concatenate(tuple(loaded.geometry.values()))
+    else:
+        mesh = loaded
+    res = find_optimal_orientation(mesh, mode=mode, lock_z_axis=lock_z_axis, printer=printer, dual_nozzle=dual_nozzle)
 
     out_m = res["mesh"]
     center_xy = (out_m.bounds[0][:2] + out_m.bounds[1][:2]) / 2.0
     out_m.apply_translation([-center_xy[0], -center_xy[1], 0])
 
     if output_path is None:
-        output_path = input_path
+        if in_place:
+            output_path = input_path
+        else:
+            p = Path(input_path)
+            output_path = str(p.with_name(f"{p.stem}_oriented.stl"))
     out_m.export(output_path)
     return output_path, res
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Smart Auto-Orienter for Bambu Lab P1S")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Smart Auto-Orienter for Bambu Lab P1S / X2D")
     parser.add_argument("input", help="Input .stl / .3mf / .obj")
-    parser.add_argument("output", nargs="?", default=None, help="Optional output path")
+    parser.add_argument("output", nargs="?", default=None, help="Optional output path (defaults to *_oriented.stl)")
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer ('p1s' or 'x2d')")
+    parser.add_argument("--dual-nozzle", action="store_true", help="Fit inside X2D dual-nozzle common zone")
     parser.add_argument("--mode", choices=["auto", "mechanical", "aesthetic"], default="auto")
     parser.add_argument("--lock-z", action="store_true", help="Lock Z axis (preserve container/thread vertical axis)")
+    parser.add_argument("--in-place", action="store_true", help="Overwrite input file in place when output is omitted")
     args = parser.parse_args()
 
-    out, _ = auto_orient_and_save(args.input, args.output, mode=args.mode, lock_z_axis=args.lock_z)
+    out, _ = auto_orient_and_save(
+        args.input, args.output, mode=args.mode, lock_z_axis=args.lock_z, in_place=args.in_place,
+        printer=args.printer, dual_nozzle=args.dual_nozzle,
+    )
     print(f"[+] Oriented & grounded model saved to {out}")
 
 

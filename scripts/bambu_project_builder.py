@@ -47,16 +47,65 @@ from render_visual_qa import render_multiview
 from slicer_decision_engine import ENGINEERING_MODES, analyze_user_prompt, resolve_slicing_parameters
 
 BAMBU_STUDIO_PATH = Path(os.getenv("BAMBU_STUDIO_EXE", r"C:\Program Files\Bambu Studio\bambu-studio.exe"))
+ORCA_SLICER_PATH = Path(os.getenv("ORCA_SLICER_EXE", r"C:\Program Files\OrcaSlicer\orca-slicer.exe"))
+_BAMBU_MACHINE_PROFILES_DIR = BAMBU_STUDIO_PATH.parent / "resources" / "profiles" / "BBL" / "machine"
 P1S_START_GCODE_TEMPLATES = {
-    "0.2": Path(r"C:\Program Files\Bambu Studio\resources\profiles\BBL\machine\Bambu Lab P1S 0.2 nozzle template machine_start_gcode.json"),
-    "0.6": Path(r"C:\Program Files\Bambu Studio\resources\profiles\BBL\machine\Bambu Lab P1S 0.6 nozzle template machine_start_gcode.json"),
-    "0.8": Path(r"C:\Program Files\Bambu Studio\resources\profiles\BBL\machine\Bambu Lab P1S 0.8 nozzle template machine_start_gcode.json"),
+    "0.2": _BAMBU_MACHINE_PROFILES_DIR / "Bambu Lab P1S 0.2 nozzle template machine_start_gcode.json",
+    "0.6": _BAMBU_MACHINE_PROFILES_DIR / "Bambu Lab P1S 0.6 nozzle template machine_start_gcode.json",
+    "0.8": _BAMBU_MACHINE_PROFILES_DIR / "Bambu Lab P1S 0.8 nozzle template machine_start_gcode.json",
 }
-P1S_06_START_GCODE_JSON = P1S_START_GCODE_TEMPLATES["0.6"]
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = REPO_ROOT / "output"
 PROFILES_DIR = REPO_ROOT / "profiles"
 BASE_P1S_CONFIG_PATH = PROFILES_DIR / "bambu_p1s_04_base_config.json"
+
+# Native Bambu Studio 2.9.2 C++ enum normalizers (verified against BambuStudio.dll)
+SCARF_SEAM_MAP = {
+    "off": "none",
+    "none": "none",
+    "contour": "external",
+    "external": "external",
+    "contour_and_hole": "all",
+    "all": "all",
+}
+FUZZY_SKIN_MAP = {
+    "none": "none",
+    "outer": "external",
+    "external": "external",
+    "all": "all",
+    "allwalls": "allwalls",
+}
+IRONING_TYPE_MAP = {
+    "off": "no ironing",
+    "no ironing": "no ironing",
+    "top": "top",
+    "topmost": "topmost",
+    "all": "solid",
+    "solid": "solid",
+}
+VALID_FUZZY_NOISE = ("classic", "perlin", "billow", "ridgedmulti", "voronoi")
+
+
+def _run_slicer_cmd(cmd: list[str], timeout: int = 90) -> tuple[int, str, str, bool]:
+    """Runs a slicer CLI subprocess and kills ONLY the spawned child PID on timeout (never global taskkill)."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or "", False
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except Exception:
+            stdout, stderr = "", ""
+        return -1, stdout or "", stderr or "", True
 
 PROFILE_ALIASES = {
     "bambu_petg_hf": "black_petg_hf_calibrated",
@@ -130,9 +179,19 @@ def build_custom_gcode_per_layer_xml(
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def load_base_p1s_config() -> dict:
-    if BASE_P1S_CONFIG_PATH.exists():
-        raw = json.loads(BASE_P1S_CONFIG_PATH.read_text(encoding="utf-8"))
+from printer_profiles import (
+    get_base_config_path,
+    get_ledger_path,
+    get_printer_spec,
+    normalize_printer_key,
+    resolve_system_filament_id,
+)
+
+
+def load_base_printer_config(printer: str = None) -> dict:
+    cfg_path = get_base_config_path(printer)
+    if cfg_path.exists():
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         for k, v in list(raw.items()):
             if isinstance(v, list):
                 raw[k] = [str(x) for x in v]
@@ -140,6 +199,10 @@ def load_base_p1s_config() -> dict:
                 raw[k] = str(v)
         return raw
     return {}
+
+
+def load_base_p1s_config() -> dict:
+    return load_base_printer_config("p1s")
 
 
 def set_bambu_cfg(cfg: dict, key: str, value, diff_set: set = None):
@@ -195,19 +258,19 @@ def apply_fast_start_gcode(start_gcode: str) -> str:
     while preserving homing, AMS load, M412 runout detection, nozzle wipe, ABL gate, and PEI Z-offset.
     """
     gc = str(start_gcode or "")
-    gc = re.sub(
+    gc, n1 = re.subn(
         r";=+\s*mech mode fast check=+\s*.*?;=+\s*f?mech mode fast check=+",
         ";===== FAST_START: skipped redundant mech mode sweep (keeping stored calibration) =====\nM975 S1 ; keep vibration suppression\n",
         gc,
         flags=re.DOTALL | re.IGNORECASE,
     )
-    gc = re.sub(
+    gc, n2 = re.subn(
         r"G92 E0\s*\nG1 E50 F200\s*\nM400\s*\nM104 S\[nozzle_temperature_initial_layer\]\s*\nG92 E0\s*\nG1 E50 F200",
         "M104 S[nozzle_temperature_initial_layer]\nG92 E0\nG1 E25 F240 ; FAST_START concise purge",
         gc,
         count=1,
     )
-    if "; FAST_START_APPLIED" not in gc:
+    if (n1 + n2) > 0 and "; FAST_START_APPLIED" not in gc:
         gc = "; FAST_START_APPLIED\n" + gc
     return gc
 
@@ -218,13 +281,13 @@ def apply_low_poop_start_gcode(start_gcode: str) -> str:
     while keeping M109 S250, homing, nozzle wipe, ABL, and mech mode fast check intact.
     """
     gc = str(start_gcode or "")
-    gc = re.sub(
+    gc, n1 = re.subn(
         r"G92 E0\s*\nG1 E50 F200\s*\nM400\s*\nM104 S\[nozzle_temperature_initial_layer\]\s*\nG92 E0\s*\nG1 E50 F200",
         "M104 S[nozzle_temperature_initial_layer]\nG92 E0\nG1 E30 F240 ; LOW_POOP_START concise 30mm purge (vs 100mm stock)",
         gc,
         count=1,
     )
-    if "; LOW_POOP_START_APPLIED" not in gc:
+    if n1 > 0 and "; LOW_POOP_START_APPLIED" not in gc:
         gc = "; LOW_POOP_START_APPLIED\n" + gc
     return gc
 
@@ -243,7 +306,7 @@ def apply_post_print_venting(end_gcode: str, vent_seconds: int, fan_pct: int = 7
     return gc + "\n" + vent_block
 
 
-def load_filament_profile(preset_name: str) -> dict:
+def load_filament_profile(preset_name: str, strict: bool = True) -> dict:
     query = (preset_name or "black_petg_hf_calibrated").lower().replace("-", "_").replace("+", "_plus").replace(" ", "_")
     mapped = PROFILE_ALIASES.get(query, query)
     exact_path = PROFILES_DIR / f"{mapped}.json"
@@ -272,10 +335,48 @@ def load_filament_profile(preset_name: str) -> dict:
         if mapped in stem or query in stem:
             return data
 
+    if strict:
+        available = ", ".join(discover_material_choices())
+        raise ValueError(f"Unknown filament profile '{preset_name}'. Available: {available}")
+
     fallback = PROFILES_DIR / "black_petg_hf_calibrated.json"
     if not fallback.exists():
         fallback = PROFILES_DIR / "bambu_petg_basic.json"
     return json.loads(fallback.read_text(encoding="utf-8"))
+
+
+def _infer_material_family(raw_material: str, fallback_name: str = "") -> str:
+    txt = f"{raw_material} {fallback_name}".upper()
+    for fam in ("PETG", "ASA", "ABS", "TPU", "PA", "PC", "PLA"):
+        if fam in txt:
+            return fam
+    return "PLA"
+
+
+def _build_filament_start_gcode(
+    filament_name: str,
+    mat_type: str,
+    exhaust_pct: int | float,
+    pa_k: str,
+    inject_m900: bool,
+    nz_key: str,
+    nozzle_mat: str,
+) -> str:
+    """
+    Generates clean material-aware filament start G-code.
+    NEVER inherits PLA's 'bed > 55 -> M106 P3 S200' (78% exhaust) onto PETG or quiet prints!
+    """
+    exh_clamped = max(0, min(100, int(round(float(exhaust_pct)))))
+    exh_pwm = int(round(exh_clamped * 255 / 100.0))
+    lines = [
+        "; filament start gcode",
+        f"M106 P3 S{exh_pwm} ; Calibrated {mat_type} chamber exhaust ({exh_clamped}%)",
+    ]
+    if mat_type == "PLA":
+        lines.append("M142 P1 R35 S40 ; PLA chamber thermal protection")
+    if inject_m900:
+        lines.append(f"M900 K{pa_k} ; Calibrated {filament_name} PA ({nz_key}mm {nozzle_mat})")
+    return "\n".join(lines)
 
 
 def _resolve_filament_meta(
@@ -283,15 +384,25 @@ def _resolve_filament_meta(
     nozzle_mm: float,
     ams_info: dict = None,
     base_filament_start_gcode: str = "; filament start gcode",
+    printer: str = "p1s",
+    chamber_temp_override: int = None,
 ) -> dict:
-    """Computes schema-ready scalar strings for one filament slot."""
+    """Computes schema-ready scalar strings for one filament slot (P1S or X2D)."""
+    printer_key = normalize_printer_key(printer)
+    is_x2d = printer_key == "x2d"
     filament = load_filament_profile(material_name)
     temps = filament.get("temperatures", {})
     ext_cfg = filament.get("extrusion", {})
     cool_cfg = filament.get("cooling", {})
-    vol_speed = str(filament.get("volumetric_limits", {}).get("max_volumetric_speed_standard_mm3_s", 22.0))
+    vol_cfg = filament.get("volumetric_limits", {})
+    vol_speed = str(
+        vol_cfg.get("max_volumetric_speed_x2d_mm3_s", vol_cfg.get("max_volumetric_speed_standard_mm3_s", 22.0))
+        if is_x2d
+        else vol_cfg.get("max_volumetric_speed_standard_mm3_s", 22.0)
+    )
 
-    is_petg = "petg" in filament.get("material", material_name).lower()
+    mat_type = _infer_material_family(filament.get("material", ""), material_name)
+    is_petg = mat_type == "PETG"
     nz_val = float(nozzle_mm)
     nz_key = f"{nz_val:.1f}"
     is_02 = abs(nz_val - 0.2) < 0.05
@@ -306,10 +417,15 @@ def _resolve_filament_meta(
 
     nozzle_init = str(nz_cfg.get("nozzle_first_layer", temps.get("nozzle_first_layer", 240 if is_petg else 220)))
     nozzle_other = str(nz_cfg.get("nozzle_other_layers", temps.get("nozzle_other_layers", 240 if is_petg else 220)))
+    nozzle_range = temps.get("nozzle_range") or ([230, 260] if is_petg else [190, 240])
+    nz_range_low = str(min(int(nozzle_range[0]), int(float(nozzle_init)), int(float(nozzle_other))))
+    nz_range_high = str(max(int(nozzle_range[1]), int(float(nozzle_init)), int(float(nozzle_other)), 260 if is_petg else 240))
     bed_temp = str(nz_cfg.get("bed_temp", temps.get("bed_textured_pei", 75 if is_petg else 55)))
     flow_ratio = str(nz_cfg.get("flow_ratio", ext_cfg.get("flow_ratio", 0.96 if is_petg else 0.98)))
     density_str = str(filament.get("density_g_cm3", 1.28 if is_petg else 1.24))
-    if "max_volumetric_speed_mm3_s" in nz_cfg:
+    if is_x2d and "max_volumetric_speed_x2d_mm3_s" in nz_cfg:
+        vol_speed = str(nz_cfg["max_volumetric_speed_x2d_mm3_s"])
+    elif "max_volumetric_speed_mm3_s" in nz_cfg:
         vol_speed = str(nz_cfg["max_volumetric_speed_mm3_s"])
     elif is_02 and is_petg:
         vol_speed = "1.8"
@@ -330,25 +446,25 @@ def _resolve_filament_meta(
     else:
         pa_k = str(default_pa)
 
-    if "filament_settings_id" in nz_cfg:
+    if is_x2d:
+        fil_id, fil_code = resolve_system_filament_id("x2d", mat_type, nz_val)
+    elif "filament_settings_id" in nz_cfg:
         fil_id = str(nz_cfg["filament_settings_id"])
-        fil_code = str(nz_cfg.get("filament_id_code", "GFG02"))
-    elif is_02:
-        fil_id = "Bambu PETG HF @BBL X1C 0.2 nozzle" if is_petg else "Bambu PLA Basic @BBL X1C 0.2 nozzle"
-        fil_code = "GFG02" if is_petg else "GFA00"
-    elif is_06:
-        fil_id = "Generic PETG HF @BBL P1S 0.6 nozzle" if is_petg else "Bambu PLA Basic @BBL P1S 0.6 nozzle"
-        fil_code = "GFSG96" if is_petg else "GFA00"
-    elif is_08:
-        fil_id = "Bambu PETG HF @BBL X1C 0.8 nozzle" if is_petg else "Bambu PLA Basic @BBL X1C 0.8 nozzle"
-        fil_code = "GFG02" if is_petg else "GFA00"
+        fil_code = str(nz_cfg.get("filament_id_code", "GFG02" if is_petg else "GFA00"))
     else:
-        fil_id = "Bambu PETG HF @BBL P1S 0.4 nozzle" if is_petg else "Bambu PLA Basic @BBL P1S 0.4 nozzle"
-        fil_code = "GFG02" if is_petg else "GFA00"
+        fil_id, fil_code = resolve_system_filament_id("p1s", mat_type, nz_val)
 
-    mat_type = "PETG" if is_petg else "PLA"
     retract_len = str(nz_cfg.get("retraction_length_mm", ext_cfg.get("retraction_length_06mm", 0.6) if (is_06 and is_petg) else ext_cfg.get("retraction_length_mm", 0.8)))
     retract_spd = str(int(round(float(nz_cfg.get("retraction_speed_mm_s", ext_cfg.get("retraction_speed_06mm", ext_cfg.get("retraction_speed_mm_s", 35)) if (is_06 and is_petg) else ext_cfg.get("retraction_speed_mm_s", 35))))))
+    raw_deretract = nz_cfg.get("deretraction_speed_mm_s", ext_cfg.get("deretraction_speed_mm_s"))
+    deretract_spd = str(int(round(float(raw_deretract)))) if raw_deretract is not None else "nil"
+    raw_wipe = nz_cfg.get("wipe", ext_cfg.get("wipe"))
+    wipe_flag = str(int(bool(raw_wipe))) if raw_wipe is not None else "nil"
+    raw_wipe_dist = nz_cfg.get("wipe_distance_mm", ext_cfg.get("wipe_distance_mm"))
+    wipe_dist = str(raw_wipe_dist) if raw_wipe_dist is not None else "nil"
+    raw_rbw = nz_cfg.get("retract_before_wipe", ext_cfg.get("retract_before_wipe"))
+    retract_before_wipe = str(raw_rbw) if raw_rbw is not None else None
+
     zhop_mm = str(nz_cfg.get("z_hop_mm", ext_cfg.get("z_hop_06mm", 0.25) if (is_06 and is_petg) else ext_cfg.get("z_hop_mm", 0.4)))
     raw_zhop_fil = str(nz_cfg.get("z_hop_type", ext_cfg.get("z_hop_type_06mm", "Slope Lift") if (is_06 and is_petg) else ext_cfg.get("z_hop_type", "Spiral Lift")))
     zhop_fil_type = {
@@ -358,50 +474,79 @@ def _resolve_filament_meta(
         "Auto": "Auto Lift",
     }.get(raw_zhop_fil, raw_zhop_fil)
 
-    clean_s = "\n".join(
-        ln for ln in str(base_filament_start_gcode or "; filament start gcode").splitlines()
-        if not ln.strip().startswith("M900 ") and "Calibrated " not in ln
-    ).rstrip()
-    if ext_cfg.get("inject_m900_start_gcode", is_petg):
-        nozzle_mat = nz_cfg.get("nozzle_material", "stainless steel" if is_02 else "hardened steel")
-        pa_note = f"M900 K{pa_k} ; Calibrated {filament['name']} PA ({nz_key}mm {nozzle_mat})"
-        start_gcode = f"{clean_s}\n{pa_note}"
+    exhaust_fan = str(nz_cfg.get("exhaust_fan_speed", cool_cfg.get("exhaust_fan_speed", 40 if is_petg else 70)))
+    nozzle_mat = str(nz_cfg.get("nozzle_material", "stainless_steel" if is_02 else "hardened_steel"))
+    inject_m900 = bool(ext_cfg.get("inject_m900_start_gcode", is_petg))
+    if is_x2d:
+        start_gcode = "; filament start gcode\n"
     else:
-        start_gcode = clean_s
+        start_gcode = _build_filament_start_gcode(
+            filament_name=filament["name"],
+            mat_type=mat_type,
+            exhaust_pct=float(exhaust_fan),
+            pa_k=pa_k,
+            inject_m900=inject_m900,
+            nz_key=nz_key,
+            nozzle_mat=nozzle_mat,
+        )
+
+    default_ch = int(nz_cfg.get("chamber_temp_x2d", temps.get("chamber_temp_x2d", 65 if mat_type in ("ABS", "ASA", "PA", "PC") else 0)))
+    if chamber_temp_override is not None:
+        chamber_temp_c = max(0, min(65, int(chamber_temp_override))) if is_x2d else 0
+    else:
+        chamber_temp_c = max(0, min(65, default_ch)) if is_x2d else 0
+
+    fan_off_int = int(nz_cfg.get("fan_off_first_layers", cool_cfg.get("fan_off_first_layers", 1)))
+    raw_full_fan = nz_cfg.get("full_fan_speed_layer", cool_cfg.get("full_fan_speed_layer"))
+    if raw_full_fan is not None:
+        full_fan_int = max(int(raw_full_fan), fan_off_int if is_petg else int(raw_full_fan))
+    else:
+        full_fan_int = (fan_off_int + 1) if is_petg else 0
 
     return {
         "filament": filament,
         "nz_cfg": nz_cfg,
+        "nz_key": nz_key,
         "is_petg": is_petg,
         "fil_id": fil_id,
         "fil_code": fil_code,
         "mat_type": mat_type,
+        "nozzle_material": nozzle_mat,
         "color_hex": color_hex,
         "density_str": density_str,
         "nozzle_init": nozzle_init,
         "nozzle_other": nozzle_other,
+        "nozzle_range_low": nz_range_low,
+        "nozzle_range_high": nz_range_high,
         "bed_temp": bed_temp,
+        "chamber_temp": str(chamber_temp_c),
         "vol_speed": vol_speed,
         "flow_ratio": flow_ratio,
         "pa_k": pa_k,
         "retract_len": retract_len,
         "retract_spd": retract_spd,
+        "bowden_retract_len": str(ext_cfg.get("bowden_retraction_length_mm", 2.0)),
+        "bowden_retract_spd": str(int(round(float(ext_cfg.get("bowden_retraction_speed_mm_s", 25))))),
+        "deretract_spd": deretract_spd,
+        "wipe_flag": wipe_flag,
+        "wipe_dist": wipe_dist,
+        "retract_before_wipe": retract_before_wipe,
         "zhop_mm": zhop_mm,
         "zhop_fil_type": zhop_fil_type,
         "fan_min": str(nz_cfg.get("fan_min_speed", cool_cfg.get("part_fan_min", 25 if is_petg else 100))),
         "fan_max": str(nz_cfg.get("fan_max_speed", cool_cfg.get("part_fan_max_06mm", 55) if (is_06 and is_petg) else cool_cfg.get("part_fan_max", 45 if is_petg else 100))),
-        "fan_off_layers": str(nz_cfg.get("fan_off_first_layers", cool_cfg.get("fan_off_first_layers", 1))),
-        "full_fan_layer": str(nz_cfg.get("full_fan_speed_layer", cool_cfg.get("full_fan_speed_layer", 3 if is_petg else 0))),
+        "fan_off_layers": str(fan_off_int),
+        "full_fan_layer": str(full_fan_int),
         "retract_min_travel": str(nz_cfg.get("retraction_minimum_travel_mm", ext_cfg.get("retraction_minimum_travel_mm", 1.0))),
         "slow_min_speed": str(nz_cfg.get("slow_down_min_speed", cool_cfg.get("slow_down_min_speed", 15 if is_petg else 20))),
         "aux_fan": str(nz_cfg.get("auxiliary_fan_speed", cool_cfg.get("auxiliary_fan_speed", 0 if is_petg else 60))),
-        "exhaust_fan": str(nz_cfg.get("exhaust_fan_speed", cool_cfg.get("exhaust_fan_speed", 40 if is_petg else 70))),
+        "exhaust_fan": exhaust_fan,
         "slow_layer_s": str(nz_cfg.get("slow_down_layer_time_s", cool_cfg.get("slow_down_layer_time_06mm_s", 6) if (is_06 and is_petg) else cool_cfg.get("slow_down_layer_time_s", 8 if is_petg else 4))),
         "overhang_fan": str(nz_cfg.get("overhang_fan_speed", cool_cfg.get("overhang_fan_speed", 100))),
-        "overhang_thresh": str(nz_cfg.get("overhang_fan_threshold", cool_cfg.get("overhang_fan_threshold", "50%"))),
+        "overhang_thresh": str(nz_cfg.get("overhang_fan_threshold", cool_cfg.get("overhang_fan_threshold", "10%" if is_petg else "50%"))),
         "start_gcode": start_gcode,
         "end_gcode": str(nz_cfg.get("filament_end_gcode", ext_cfg.get("filament_end_gcode", "; filament end gcode \n\n"))),
-        "temp_vitrif": "70" if is_petg else "45",
+        "temp_vitrif": "100" if mat_type in ("ABS", "ASA", "PC") else ("70" if is_petg else "45"),
         "cooling_slowdown_logic": str(nz_cfg.get("cooling_slowdown_logic", cool_cfg.get("cooling_slowdown_logic", "uniform_cooling"))),
         "cooling_transition_dist": str(nz_cfg.get("cooling_perimeter_transition_distance", cool_cfg.get("cooling_perimeter_transition_distance", 10))),
         "dry_temp": str(filament.get("drying_recommended", {}).get("temp_c", 65 if is_petg else 50)),
@@ -417,11 +562,17 @@ def _expand_filament_arrays(
     ams_eco: bool = False,
     scarf_type: str = "none",
     cooling_logic: str = "auto",
+    ams_slot_numbers: list[int] = None,
+    printer: str = "p1s",
+    dual_support_interface: bool = False,
 ):
     """
     Populates per-filament list[str] entries for N >= 1 slots while preserving Bambu C++ schema.
-    Computes luminance-aware flush matrix for same-material swaps and keeps incompatible PLA/PETG at 750 mm^3.
+    Supports both single-nozzle P1S (750 mm^3 incompatible flush) and dual-nozzle X2D
+    (independent Direct Drive Nozzle 1 + Rear Bowden Nozzle 2 => 0 mm^3 cross-nozzle flush!).
     """
+    printer_key = normalize_printer_key(printer)
+    is_x2d = printer_key == "x2d"
     n = len(slot_metas)
     per_slot_keys = {
         "filament_settings_id": [m["fil_id"] for m in slot_metas],
@@ -437,24 +588,28 @@ def _expand_filament_arrays(
         "temperature_vitrification": [m["temp_vitrif"] for m in slot_metas],
         "nozzle_temperature_initial_layer": [m["nozzle_init"] for m in slot_metas],
         "nozzle_temperature": [m["nozzle_other"] for m in slot_metas],
+        "nozzle_temperature_range_low": [m["nozzle_range_low"] for m in slot_metas],
+        "nozzle_temperature_range_high": [m["nozzle_range_high"] for m in slot_metas],
         "textured_plate_temp": [m["bed_temp"] for m in slot_metas],
         "textured_plate_temp_initial_layer": [m["bed_temp"] for m in slot_metas],
         "hot_plate_temp": [m["bed_temp"] for m in slot_metas],
         "hot_plate_temp_initial_layer": [m["bed_temp"] for m in slot_metas],
-        "bed_temperature": [m["bed_temp"] for m in slot_metas],
-        "bed_temperature_initial_layer": [m["bed_temp"] for m in slot_metas],
         "filament_max_volumetric_speed": [m["vol_speed"] for m in slot_metas],
         "filament_flow_ratio": [m["flow_ratio"] for m in slot_metas],
         "enable_pressure_advance": ["1"] * n,
         "pressure_advance": [m["pa_k"] for m in slot_metas],
         "filament_retraction_length": [m["retract_len"] for m in slot_metas],
         "filament_retraction_speed": [m["retract_spd"] for m in slot_metas],
+        "filament_deretraction_speed": [m["deretract_spd"] for m in slot_metas],
+        "filament_wipe": [m["wipe_flag"] for m in slot_metas],
+        "filament_wipe_distance": [m["wipe_dist"] for m in slot_metas],
         "filament_z_hop": [m["zhop_mm"] for m in slot_metas],
         "filament_z_hop_types": [m["zhop_fil_type"] for m in slot_metas],
         "fan_min_speed": [m["fan_min"] for m in slot_metas],
         "fan_max_speed": [m["fan_max"] for m in slot_metas],
         "close_fan_the_first_x_layers": [m["fan_off_layers"] for m in slot_metas],
         "full_fan_speed_layer": [m["full_fan_layer"] for m in slot_metas],
+        "first_x_layer_fan_speed": ["0"] * n,
         "filament_retraction_minimum_travel": [m["retract_min_travel"] for m in slot_metas],
         "slow_down_min_speed": [m["slow_min_speed"] for m in slot_metas],
         "additional_cooling_fan_speed": [m["aux_fan"] for m in slot_metas],
@@ -475,11 +630,23 @@ def _expand_filament_arrays(
         "filament_dev_drying_softening_temperature": [m["temp_vitrif"] for m in slot_metas],
     }
 
-    if scarf_type and scarf_type != "none":
-        per_slot_keys["filament_scarf_seam_type"] = [str(scarf_type)] * n
+    if is_x2d:
+        per_slot_keys["chamber_temperatures"] = [str(m.get("chamber_temp", "0")) for m in slot_metas]
+        per_slot_keys["filament_diameter_map"] = [str(m.get("nz_key", "0.4")) for m in slot_metas]
+        if any(int(float(m.get("chamber_temp", 0))) > 0 for m in slot_metas):
+            fil_diff.add("chamber_temperatures")
+
+    if any(m.get("retract_before_wipe") is not None for m in slot_metas):
+        per_slot_keys["filament_retract_before_wipe"] = [
+            str(m["retract_before_wipe"]) if m.get("retract_before_wipe") is not None else "nil"
+            for m in slot_metas
+        ]
+
+    if scarf_type and scarf_type not in ("none", "off"):
+        bs_scarf = SCARF_SEAM_MAP.get(str(scarf_type), str(scarf_type))
+        per_slot_keys["filament_scarf_seam_type"] = [bs_scarf] * n
 
     if ams_eco:
-        # Machine extruder arrays stay at base extruder length (2); per-filament arrays use length n
         cfg["long_retractions_when_cut"] = ["1"] * max(1, len(cfg.get("long_retractions_when_cut", ["0", "0"])))
         cfg["retraction_distances_when_cut"] = ["14"] * max(1, len(cfg.get("retraction_distances_when_cut", ["18", "18"])))
         per_slot_keys["filament_long_retractions_when_cut"] = ["1"] * n
@@ -488,6 +655,8 @@ def _expand_filament_arrays(
     tracked_fil_keys = {
         "nozzle_temperature_initial_layer",
         "nozzle_temperature",
+        "nozzle_temperature_range_low",
+        "nozzle_temperature_range_high",
         "textured_plate_temp",
         "textured_plate_temp_initial_layer",
         "hot_plate_temp",
@@ -498,12 +667,17 @@ def _expand_filament_arrays(
         "pressure_advance",
         "filament_retraction_length",
         "filament_retraction_speed",
+        "filament_deretraction_speed",
+        "filament_wipe",
+        "filament_wipe_distance",
+        "filament_retract_before_wipe",
         "filament_z_hop",
         "filament_z_hop_types",
         "fan_min_speed",
         "fan_max_speed",
         "close_fan_the_first_x_layers",
         "full_fan_speed_layer",
+        "first_x_layer_fan_speed",
         "filament_retraction_minimum_travel",
         "slow_down_min_speed",
         "additional_cooling_fan_speed",
@@ -529,19 +703,29 @@ def _expand_filament_arrays(
         if k in tracked_fil_keys:
             fil_diff.add(k)
 
-    # Expand remaining 1- or 2-element filament arrays in base config to exact length n when n > 1
+    # Normalize untouched base filament_* arrays cleanly for N >= 1 (fixes 2-variant Standard/High-Flow leak at N=2!)
+    explicit_keys = set(per_slot_keys.keys())
     if n > 1:
         cfg["filament_colour_type"] = ["1"] * n
         cfg["filament_is_support"] = ["0"] * n
         cfg["filament_soluble"] = ["0"] * n
-        cfg["filament_map"] = [str(i + 1) for i in range(n)]
-        cfg["filament_self_index"] = ["1"] * n
+        if ams_slot_numbers and len(ams_slot_numbers) >= n:
+            cfg["filament_map"] = [str(int(ams_slot_numbers[i])) for i in range(n)]
+        else:
+            cfg["filament_map"] = [str(i + 1) for i in range(n)]
+        cfg["filament_self_index"] = [str(i + 1) for i in range(n)]
         cfg["filament_printable"] = ["3"] * n
         cfg["filament_diameter"] = ["1.75"] * n
         cfg["filament_minimal_purge_on_wipe_tower"] = ["15"] * n
         cfg["filament_prime_volume"] = ["45"] * n
         cfg["filament_volume_map"] = [str(i) for i in range(n)]
-        cfg["filament_nozzle_map"] = ["0"] * n
+        if is_x2d:
+            if dual_support_interface or (n == 2 and slot_metas[0]["mat_type"] != slot_metas[1]["mat_type"]):
+                cfg["filament_nozzle_map"] = ["1", "2"] + ["1"] * max(0, n - 2)
+            else:
+                cfg["filament_nozzle_map"] = ["1"] * n
+        else:
+            cfg["filament_nozzle_map"] = ["0"] * n
         cfg["filament_cost"] = ["24.99"] * n
         cfg["activate_air_filtration"] = ["0"] * n
         cfg["complete_print_exhaust_fan_speed"] = [m["exhaust_fan"] for m in slot_metas]
@@ -552,46 +736,72 @@ def _expand_filament_arrays(
         cfg["supertack_plate_temp"] = ["45"] * n
         cfg["supertack_plate_temp_initial_layer"] = ["45"] * n
         cfg["fan_cooling_layer_time"] = ["100"] * n
-        cfg["first_x_layer_fan_speed"] = ["0"] * n
         cfg["slow_down_for_layer_cooling"] = ["1"] * n
+        explicit_keys.update({
+            "filament_colour_type",
+            "filament_is_support",
+            "filament_soluble",
+            "filament_map",
+            "filament_self_index",
+            "filament_printable",
+            "filament_diameter",
+            "filament_minimal_purge_on_wipe_tower",
+            "filament_prime_volume",
+            "filament_volume_map",
+            "filament_nozzle_map",
+            "filament_cost",
+        })
         for k, v in list(cfg.items()):
-            if k.startswith("filament_") and isinstance(v, list) and len(v) in (1, 2) and len(v) != n:
+            if k.startswith("filament_") and k not in explicit_keys and isinstance(v, list) and len(v) in (1, 2):
                 cfg[k] = [v[0]] * n
         for fk in (
             "chamber_temperatures",
+            "close_additional_fan_first_x_layers",
             "default_filament_colour",
             "enable_overhang_bridge_fan",
+            "impact_strength_z",
             "no_slow_down_for_cooling_on_outwalls",
-            "nozzle_temperature_range_high",
-            "nozzle_temperature_range_low",
             "overhang_threshold_participating_cooling",
             "pre_start_fan_time",
             "reduce_fan_stop_start_freq",
             "required_nozzle_HRC",
         ):
-            if isinstance(cfg.get(fk), list) and len(cfg[fk]) == 1:
+            if fk not in explicit_keys and isinstance(cfg.get(fk), list) and len(cfg[fk]) in (1, 2):
                 cfg[fk] = [cfg[fk][0]] * n
-        cfg["flush_volumes_vector"] = ["140"] * (2 * n)
         same_family = len({m["mat_type"] for m in slot_metas}) == 1
-        cfg["flush_multiplier"] = ["0.65" if (ams_eco and same_family) else "1"]
-        # Safe luminance-aware purge matrix: high purge (750 mm^3) between incompatible materials
-        matrix = []
-        for i in range(n):
-            lum_i = _hex_luminance(slot_metas[i]["color_hex"])
-            for j in range(n):
-                if i == j:
-                    matrix.append("0")
-                elif slot_metas[i]["mat_type"] != slot_metas[j]["mat_type"]:
-                    matrix.append("750")
-                else:
-                    lum_j = _hex_luminance(slot_metas[j]["color_hex"])
-                    delta = lum_j - lum_i
-                    if delta > 0:
-                        vol = int(round(260 + 200 * delta))
+        x2d_independent_dual = is_x2d and n == 2 and cfg.get("filament_nozzle_map") == ["1", "2"]
+        if x2d_independent_dual:
+            cfg["flush_volumes_vector"] = ["0"] * (2 * n)
+            cfg["flush_multiplier"] = ["1"]
+            cfg["flush_volumes_matrix"] = ["0"] * (n * n)
+        else:
+            cfg["flush_volumes_vector"] = (["140"] if same_family else ["750"]) * (2 * n)
+            cfg["flush_multiplier"] = ["0.65" if (ams_eco and same_family) else "1"]
+            matrix = []
+            for i in range(n):
+                lum_i = _hex_luminance(slot_metas[i]["color_hex"])
+                for j in range(n):
+                    if i == j:
+                        matrix.append("0")
+                    elif slot_metas[i]["mat_type"] != slot_metas[j]["mat_type"]:
+                        matrix.append("750")
                     else:
-                        vol = int(round(220 + 80 * delta))
-                    matrix.append(str(max(140, min(460, vol))))
-        cfg["flush_volumes_matrix"] = matrix
+                        lum_j = _hex_luminance(slot_metas[j]["color_hex"])
+                        delta = lum_j - lum_i
+                        if delta > 0:
+                            vol = int(round(260 + 200 * delta))
+                        else:
+                            vol = int(round(220 + 80 * delta))
+                        matrix.append(str(max(140, min(460, vol))))
+            cfg["flush_volumes_matrix"] = matrix
+    else:
+        if ams_slot_numbers:
+            cfg["filament_map"] = [str(int(ams_slot_numbers[0]))]
+        if is_x2d:
+            cfg["filament_nozzle_map"] = ["1"]
+        for k, v in list(cfg.items()):
+            if k.startswith("filament_") and k not in explicit_keys and isinstance(v, list) and len(v) == 2:
+                cfg[k] = [v[0]]
 
 
 def rewrite_3mf_project_settings(
@@ -604,94 +814,101 @@ def rewrite_3mf_project_settings(
     custom_gcode_xml: bytes = None,
 ):
     """Safely rewrites Metadata/project_settings.config, sanitized plater_name, optional object/part extruders & custom_gcode_per_layer.xml."""
-    tmp_zip = dst_3mf.with_suffix(".rewrite.tmp.zip")
+    tmp_zip = dst_3mf.with_name(f"{dst_3mf.stem}.{os.getpid()}.rewrite.tmp.zip")
     cfg_bytes = json.dumps(new_cfg, indent=4, ensure_ascii=False).encode("utf-8")
     clean_label = sanitize_bambu_name(plater_name)[:42] if plater_name else None
-    with zipfile.ZipFile(src_3mf, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        found = False
-        found_custom_xml = False
-        for item in zin.infolist():
-            if item.filename == "Metadata/project_settings.config":
-                zout.writestr(item.filename, cfg_bytes)
-                found = True
-            elif item.filename == "Metadata/custom_gcode_per_layer.xml" and custom_gcode_xml is not None:
-                zout.writestr(item.filename, custom_gcode_xml)
-                found_custom_xml = True
-            elif item.filename == "Metadata/model_settings.config" and (clean_label or object_extruders or part_extruders):
-                ms_root = ET.fromstring(zin.read(item.filename))
-                if clean_label:
-                    for pl in ms_root.findall("plate"):
-                        updated = False
-                        for md in pl.findall("metadata"):
-                            if md.attrib.get("key") == "plater_name":
-                                md.attrib["value"] = clean_label
-                                updated = True
-                                break
-                        if not updated:
-                            ET.SubElement(pl, "metadata", key="plater_name", value=clean_label)
-                if object_extruders:
-                    objs = ms_root.findall("object")
-                    for idx_obj, obj_el in enumerate(objs):
-                        ext_val = str(object_extruders[min(idx_obj, len(object_extruders) - 1)])
-                        updated_e = False
-                        for md in obj_el.findall("metadata"):
-                            if md.attrib.get("key") == "extruder":
-                                md.attrib["value"] = ext_val
-                                updated_e = True
-                                break
-                        if not updated_e:
-                            ET.SubElement(obj_el, "metadata", key="extruder", value=ext_val)
-                if part_extruders:
-                    p_idx = 0
-                    for obj_el in ms_root.findall("object"):
-                        for part_el in obj_el.findall("part"):
-                            ext_val = str(part_extruders[min(p_idx, len(part_extruders) - 1)])
-                            updated_pe = False
-                            for md in part_el.findall("metadata"):
+    try:
+        with zipfile.ZipFile(src_3mf, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            found = False
+            found_custom_xml = False
+            for item in zin.infolist():
+                if item.filename == "Metadata/project_settings.config":
+                    zout.writestr(item.filename, cfg_bytes)
+                    found = True
+                elif item.filename == "Metadata/custom_gcode_per_layer.xml" and custom_gcode_xml is not None:
+                    zout.writestr(item.filename, custom_gcode_xml)
+                    found_custom_xml = True
+                elif item.filename == "Metadata/model_settings.config" and (clean_label or object_extruders or part_extruders):
+                    ms_root = ET.fromstring(zin.read(item.filename))
+                    if clean_label:
+                        for pl in ms_root.findall("plate"):
+                            updated = False
+                            for md in pl.findall("metadata"):
+                                if md.attrib.get("key") == "plater_name":
+                                    md.attrib["value"] = clean_label
+                                    updated = True
+                                    break
+                            if not updated:
+                                ET.SubElement(pl, "metadata", key="plater_name", value=clean_label)
+                    if object_extruders:
+                        objs = ms_root.findall("object")
+                        for idx_obj, obj_el in enumerate(objs):
+                            ext_val = str(object_extruders[min(idx_obj, len(object_extruders) - 1)])
+                            updated_e = False
+                            for md in obj_el.findall("metadata"):
                                 if md.attrib.get("key") == "extruder":
                                     md.attrib["value"] = ext_val
-                                    updated_pe = True
+                                    updated_e = True
                                     break
-                            if not updated_pe:
-                                ET.SubElement(part_el, "metadata", key="extruder", value=ext_val)
-                            p_idx += 1
-                zout.writestr(item.filename, ET.tostring(ms_root, encoding="utf-8", xml_declaration=True))
-            else:
-                zout.writestr(item.filename, zin.read(item.filename))
-        if not found:
-            zout.writestr("Metadata/project_settings.config", cfg_bytes)
-        if custom_gcode_xml is not None and not found_custom_xml:
-            zout.writestr("Metadata/custom_gcode_per_layer.xml", custom_gcode_xml)
-    if dst_3mf.exists():
-        dst_3mf.unlink()
-    tmp_zip.rename(dst_3mf)
+                            if not updated_e:
+                                ET.SubElement(obj_el, "metadata", key="extruder", value=ext_val)
+                    if part_extruders:
+                        p_idx = 0
+                        for obj_el in ms_root.findall("object"):
+                            for part_el in obj_el.findall("part"):
+                                ext_val = str(part_extruders[min(p_idx, len(part_extruders) - 1)])
+                                updated_pe = False
+                                for md in part_el.findall("metadata"):
+                                    if md.attrib.get("key") == "extruder":
+                                        md.attrib["value"] = ext_val
+                                        updated_pe = True
+                                        break
+                                if not updated_pe:
+                                    ET.SubElement(part_el, "metadata", key="extruder", value=ext_val)
+                                p_idx += 1
+                    zout.writestr(item.filename, ET.tostring(ms_root, encoding="utf-8", xml_declaration=True))
+                else:
+                    zout.writestr(item.filename, zin.read(item.filename))
+            if not found:
+                zout.writestr("Metadata/project_settings.config", cfg_bytes)
+            if custom_gcode_xml is not None and not found_custom_xml:
+                zout.writestr("Metadata/custom_gcode_per_layer.xml", custom_gcode_xml)
+        os.replace(tmp_zip, dst_3mf)
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
 
 
-def verify_slice_with_bambu_cli(project_3mf: Path, is_petg: bool = False) -> dict:
+def verify_slice_with_bambu_cli(
+    project_3mf: Path,
+    is_petg: bool = False,
+    slicer_exe: Path = None,
+    max_exhaust_pct: int | None = None,
+    printer: str = "p1s",
+) -> dict:
     """
-    Runs real headless Bambu Studio slicing (--slice 0) into an auto-cleaned temp folder,
-    checks return_code == 0 and warning_message, runs gcode_inspector.py on the sliced G-code,
-    and extracts exact filament grams and print minutes.
+    Runs real headless Bambu Studio or OrcaSlicer slicing (--slice 0) into an auto-cleaned temp folder,
+    checks return_code == 0, ZERO warnings across ALL plates, runs gcode_inspector.py on EVERY sliced
+    plate G-code, and returns verified=False whenever warnings or G-code audit failures occur.
     """
-    if not BAMBU_STUDIO_PATH.exists():
-        return {"verified": False, "reason": "Bambu Studio executable not found"}
+    exe = Path(slicer_exe) if slicer_exe else BAMBU_STUDIO_PATH
+    if not exe.exists():
+        return {"verified": False, "reason": f"Slicer executable not found: {exe}"}
 
     with tempfile.TemporaryDirectory() as td:
-        cmd = [str(BAMBU_STUDIO_PATH), "--slice", "0", "--outputdir", td, str(project_3mf)]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-        except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/F", "/IM", "bambu-studio.exe"], capture_output=True)
-            return {"verified": False, "reason": "Bambu Studio CLI --slice 0 timed out after 90s"}
+        cmd = [str(exe), "--slice", "0", "--outputdir", td, str(project_3mf)]
+        rc_proc, _stdout, stderr, timed_out = _run_slicer_cmd(cmd, timeout=90)
+        if timed_out:
+            return {"verified": False, "reason": f"{exe.name} --slice 0 timed out after 90s"}
         rj_path = Path(td) / "result.json"
         gcode_files = sorted(Path(td).glob("*.gcode"))
         gcode_exists = len(gcode_files) > 0
 
-        if proc.returncode != 0 or not rj_path.exists():
+        if rc_proc != 0 or not rj_path.exists():
             return {
                 "verified": False,
-                "return_code": proc.returncode,
-                "reason": f"Bambu CLI exited with code {proc.returncode}"
+                "return_code": rc_proc,
+                "reason": f"{exe.name} CLI exited with code {rc_proc}: {stderr.strip()[:240]}",
             }
 
         data = json.loads(rj_path.read_text(encoding="utf-8"))
@@ -701,40 +918,75 @@ def verify_slice_with_bambu_cli(project_3mf: Path, is_petg: bool = False) -> dic
             return {
                 "verified": False,
                 "return_code": rc,
-                "reason": data.get("error_string", "Unknown slicer error")
+                "reason": data.get("error_string", "Unknown slicer error"),
             }
 
-        p0 = plates[0]
-        warn_msg = (p0.get("warning_message") or "").strip()
-        fils = p0.get("filaments", [])
-        used_g = sum(float(f.get("total_used_g", 0.0)) for f in fils)
-        pred_sec = float(
-            p0.get("total_predication")
-            or p0.get("total_prediction")
-            or p0.get("main_predication")
-            or 0.0
-        )
-        feat_times = p0.get("feature_type_times", {})
+        warn_parts = []
+        used_g = 0.0
+        pred_sec = 0.0
+        bridge_s = 0.0
+        overhang_s = 0.0
+        for idx_p, pl in enumerate(plates, start=1):
+            wm = (pl.get("warning_message") or "").strip()
+            if wm:
+                warn_parts.append(f"Plate {idx_p}: {wm}" if len(plates) > 1 else wm)
+            for f in pl.get("filaments", []):
+                used_g += float(f.get("total_used_g", 0.0))
+            pred_sec += float(
+                pl.get("total_predication")
+                or pl.get("total_prediction")
+                or pl.get("main_predication")
+                or 0.0
+            )
+            ft = pl.get("feature_type_times", {})
+            bridge_s += float(ft.get("Bridge", 0.0))
+            overhang_s += float(ft.get("Overhang wall", 0.0))
+        warn_msg = " | ".join(warn_parts)
 
         gcode_audit = None
+        plate_audits = []
+        audit_ok = True
         if gcode_files:
-            try:
-                gcode_audit = inspect_gcode(str(gcode_files[0]), is_petg=is_petg)
-            except Exception as ex:
-                gcode_audit = {"error": str(ex)}
+            for gf in gcode_files:
+                try:
+                    ga = inspect_gcode(str(gf), is_petg=is_petg, printer=printer)
+                    plate_audits.append(ga)
+                    if not ga.get("passed_gcode_audit", False):
+                        audit_ok = False
+                except Exception as ex:
+                    plate_audits.append({"error": str(ex), "passed_gcode_audit": False})
+                    audit_ok = False
+            gcode_audit = plate_audits[0]
+        else:
+            audit_ok = False
+
+        verified = bool(gcode_exists and not warn_msg and audit_ok)
+        reason = None
+        if not verified:
+            if warn_msg:
+                reason = f"Slicer warning: {warn_msg}"
+            elif not audit_ok:
+                issues = (gcode_audit or {}).get("issues") or [(gcode_audit or {}).get("error", "G-code audit failed")]
+                reason = f"G-code audit failed: {'; '.join(str(x) for x in issues)}"
+            else:
+                reason = "No G-code file generated"
 
         return {
-            "verified": True,
+            "verified": verified,
+            "reason": reason,
+            "slicer": exe.name,
             "gcode_generated": gcode_exists,
+            "plates_sliced": len(plates),
             "warning_message": warn_msg,
             "sliced_layer_height": round(float(data.get("layer_height", 0.0)), 3),
             "sliced_wall_loops": int(data.get("wall_loops", 0)),
             "sliced_infill_pct": round(float(data.get("sparse_infill_density", 0.0)), 1),
             "exact_weight_g": round(used_g, 2),
             "exact_time_min": round(pred_sec / 60.0, 1),
-            "bridge_time_s": round(float(feat_times.get("Bridge", 0.0)), 1),
-            "overhang_wall_time_s": round(float(feat_times.get("Overhang wall", 0.0)), 1),
+            "bridge_time_s": round(bridge_s, 1),
+            "overhang_wall_time_s": round(overhang_s, 1),
             "gcode_audit": gcode_audit,
+            "plate_audits": plate_audits,
         }
 
 
@@ -780,9 +1032,18 @@ def build_bambu_project(
     counterbore_bridging: str = None,
     cooling_logic: str = "auto",
     alternate_extra_wall: bool = None,
-    seam_away_overhangs: bool = True,
+    seam_away_overhangs: bool = None,
     embed_wall_infill: bool = None,
+    slicer: str = "bambu",
+    z_contouring: bool = False,
+    printer: str = None,
+    chamber_temp: int = None,
 ) -> dict:
+    printer_key = normalize_printer_key(printer)
+    printer_spec = get_printer_spec(printer_key)
+    is_x2d = printer_key == "x2d"
+    dual_zone = bool(dual_support_interface and printer_spec.get("dual_physical_nozzles"))
+
     if isinstance(input_files, (str, Path)):
         in_paths = [Path(input_files).resolve()]
     else:
@@ -792,10 +1053,27 @@ def build_bambu_project(
         if not p.exists():
             raise FileNotFoundError(f"Input file not found: {p}")
 
+    if dual_support_interface and color_swaps:
+        if any(int(slot) == 2 for _, slot in color_swaps):
+            raise ValueError(
+                "Invalid combination: --dual reserves Slot 2 for breakaway support interface, "
+                "which conflicts with --color-swap targeting Slot 2."
+            )
+
+    slicer_key = str(slicer or "bambu").strip().lower()
+    if slicer_key == "orca":
+        slicer_exe = ORCA_SLICER_PATH
+        if not slicer_exe.exists():
+            raise FileNotFoundError(f"OrcaSlicer executable not found at {slicer_exe} (set ORCA_SLICER_EXE in .env)")
+    else:
+        slicer_exe = BAMBU_STUDIO_PATH
+
     primary_in = in_paths[0]
     model_name = primary_in.stem
     if output_filename is None:
         output_filename = f"{model_name}.3mf"
+    elif not str(output_filename).lower().endswith(".3mf"):
+        output_filename = f"{output_filename}.3mf"
 
     out_req = Path(output_filename)
     if out_req.is_absolute():
@@ -810,627 +1088,833 @@ def build_bambu_project(
     work_out_dir.mkdir(parents=True, exist_ok=True)
     model_name = out_3mf.stem
 
+    base_p1s_cfg = load_base_printer_config(printer_key)
+    if not base_p1s_cfg:
+        raise RuntimeError(f"Base {printer_spec['display_name']} config missing or empty: {get_base_config_path(printer_key)}")
+
     print(f"\n=======================================================")
-    print(f"[*] MASTER BAMBU STUDIO SLICER: '{output_filename}'")
+    print(f"[*] MASTER SLICER ({slicer_exe.name} | {printer_spec['display_name']}): '{output_filename}'")
     print(f"=======================================================")
 
     # 1. DFM & Cavity Audit + Smooth Tessellation (<=245k faces) + Cavity-Safe Surgical Healing
     prepared_inputs = []
     temp_files = []
+    stage1_3mf = work_out_dir / f"{model_name}_{os.getpid()}_stage1_temp.3mf"
     primary_dfm = None
     primary_mesh = None
+    all_meshes = []
+    all_dfms = []
 
-    for idx, p in enumerate(in_paths):
-        is_step = p.suffix.lower() in [".step", ".stp"]
-        audit_target = p
-        if is_step:
-            from build123d import import_step, export_stl
-            from OCP.BRepTools import BRepTools
-            import trimesh as _tm
-            shape = import_step(str(p))
-            tmp_stl = work_out_dir / f"{p.stem}_brep_{idx}_temp.stl"
-            for lin_tol, ang_tol in ((0.002, 0.025), (0.005, 0.045), (0.012, 0.10)):
-                BRepTools.Clean_s(shape.wrapped)
-                export_stl(shape, str(tmp_stl), tolerance=lin_tol, angular_tolerance=ang_tol)
-                if len(_tm.load(str(tmp_stl), force="mesh").faces) <= 245000:
-                    break
-            audit_target = tmp_stl
-            temp_files.append(tmp_stl)
+    try:
+        for idx, p in enumerate(in_paths):
+            is_step = p.suffix.lower() in [".step", ".stp"]
+            audit_target = p
+            if is_step:
+                from build123d import import_step, export_stl
+                from OCP.BRepTools import BRepTools
+                import trimesh as _tm
+                shape = import_step(str(p))
+                tmp_stl = work_out_dir / f"{p.stem}_brep_{idx}_{os.getpid()}_temp.stl"
+                for lin_tol, ang_tol in ((0.002, 0.025), (0.005, 0.045), (0.012, 0.10)):
+                    BRepTools.Clean_s(shape.wrapped)
+                    export_stl(shape, str(tmp_stl), tolerance=lin_tol, angular_tolerance=ang_tol)
+                    if len(_tm.load(str(tmp_stl), force="mesh").faces) <= 245000:
+                        break
+                audit_target = tmp_stl
+                temp_files.append(tmp_stl)
 
-        dfm_rep, m_obj = run_dfm_audit(str(audit_target), nozzle_mm=nozzle_mm)
-        if idx == 0:
-            primary_dfm = dfm_rep
-            primary_mesh = m_obj
-
-        if dfm_rep["cavities"]["plugged_cavity_detected"] and not allow_plugged_cavity:
-            for tf in temp_files:
-                tf.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"BLOCKED BY DFM AUDIT: Plugged internal cavity detected in '{p.name}' at Z={dfm_rep['cavities']['plugged_z_ranges_mm']} mm! "
-                "Fix boolean order ('Keep-Out Cavity Subtracted Last') or pass --allow-plugged if intentional."
-            )
-
-        work_path = audit_target if is_step else p
-        if not is_step and (not dfm_rep["is_watertight"] or dfm_rep["topology"]["overlapping_unmerged_shells"]):
-            print(f"[*] Healing mesh topology safely via Blender Surgical Heal (cavity-preserving): {p.name}")
-            from blender_mesh_tools import surgical_heal
-            healed_tmp = work_out_dir / f"{p.stem}_healed_temp.stl"
-            surgical_heal(str(p), str(healed_tmp))
-            work_path = healed_tmp
-            temp_files.append(healed_tmp)
-            dfm_rep, m_obj = run_dfm_audit(str(work_path), nozzle_mm=nozzle_mm)
+            dfm_rep, m_obj = run_dfm_audit(str(audit_target), nozzle_mm=nozzle_mm, printer=printer_key, dual_nozzle=dual_zone)
             if idx == 0:
                 primary_dfm = dfm_rep
                 primary_mesh = m_obj
 
-        prepared_inputs.append((work_path, is_step))
+            if dfm_rep["cavities"]["plugged_cavity_detected"] and not allow_plugged_cavity:
+                raise RuntimeError(
+                    f"BLOCKED BY DFM AUDIT: Plugged internal cavity detected in '{p.name}' at Z={dfm_rep['cavities']['plugged_z_ranges_mm']} mm! "
+                    "Fix boolean order ('Keep-Out Cavity Subtracted Last') or pass --allow-plugged if intentional."
+                )
 
-    # 2. Resolve Engineering Mode & Calibrated Parameters
-    if mode == "auto" and user_prompt:
-        mode_key, detected_mat, _ = analyze_user_prompt(user_prompt)
-        if material_name in ("black_petg_hf_calibrated", "bambu_petg_basic") and detected_mat:
-            material_name = detected_mat
-    elif mode.upper() in ENGINEERING_MODES:
-        mode_key = mode.upper()
-    elif mode.lower() in ["aesthetic", "hq", "figure"]:
-        mode_key = "AESTHETIC_HQ"
-    elif mode.lower() in ["mechanical", "strength", "power"]:
-        mode_key = "MECHANICAL_STRENGTH"
-    elif mode.lower() in ["precision", "fit", "threads"]:
-        mode_key = "PRECISION_FIT"
-    elif mode.lower() in ["draft", "fast"]:
-        mode_key = "FAST_DRAFT"
-    else:
-        mode_key = "PRECISION_FIT" if primary_dfm["cavities"]["has_internal_cavity"] else "MECHANICAL_STRENGTH"
+            work_path = audit_target if is_step else p
+            if not is_step and (not dfm_rep["is_watertight"] or dfm_rep["topology"]["overlapping_unmerged_shells"]):
+                print(f"[*] Healing mesh topology safely via Surgical Heal (cavity-preserving): {p.name}")
+                from blender_mesh_tools import surgical_heal
+                healed_tmp = work_out_dir / f"{p.stem}_healed_{idx}_{os.getpid()}_temp.stl"
+                surgical_heal(str(p), str(healed_tmp))
+                work_path = healed_tmp
+                temp_files.append(healed_tmp)
+                dfm_rep, m_obj = run_dfm_audit(str(work_path), nozzle_mm=nozzle_mm, printer=printer_key, dual_nozzle=dual_zone)
+                if idx == 0:
+                    primary_dfm = dfm_rep
+                    primary_mesh = m_obj
 
-    # Query Live AMS Slots BEFORE resolving filaments if --ams-slot or --ams-slots is provided
-    requested_slots = ams_slots if ams_slots else ([ams_slot] if ams_slot else [])
-    ams_slot_map = {}
-    if requested_slots:
-        try:
-            from bambu_p1s_client import BambuP1SClient
-            client = BambuP1SClient()
-            summary = client.get_formatted_summary()
-            for s in summary.get("ams_slots", []):
-                if s.get("slot") in requested_slots:
-                    ams_slot_map[int(s["slot"])] = s
-                    print(
-                        f"[*] Live AMS Slot {s['slot']} synced: {s['material']} "
-                        f"({s['color_hex']}, Hum={summary.get('ams_humidity')}/5 {summary.get('ams_humidity_grade')})"
-                    )
-            for w in summary.get("warnings", []):
-                print(f"    [!] AMS Telemetry Warning: {w}")
-        except Exception as ex:
-            print(f"[!] Note: Live AMS telemetry unreachable ({ex}); using local profile '{material_name}'.")
+            all_dfms.append(dfm_rep)
+            all_meshes.append(m_obj)
+            prepared_inputs.append((work_path, is_step))
 
-    primary_ams = ams_slot_map.get(requested_slots[0]) if requested_slots else None
-    primary_ledger = spool_ledger.get_slot(requested_slots[0]) if (spool_ledger and requested_slots) else None
-    if material_name == "auto":
-        if primary_ledger and primary_ledger.get("profile"):
-            material_name = primary_ledger["profile"]
-            print(f"[*] Spool Ledger Auto-Profile (Slot {requested_slots[0]}): '{material_name}'")
-        elif primary_ams and "PLA" in primary_ams["material"].upper():
-            material_name = "bambu_pla_basic"
-        else:
-            material_name = "black_petg_hf_calibrated"
-    elif primary_ams:
-        if "PETG" in primary_ams["material"].upper() and "pla" in material_name.lower():
-            material_name = primary_ledger["profile"] if (primary_ledger and "petg" in str(primary_ledger.get("profile", "")).lower()) else "black_petg_hf_calibrated"
-        elif "PLA" in primary_ams["material"].upper() and "petg" in material_name.lower():
-            material_name = primary_ledger["profile"] if (primary_ledger and "pla" in str(primary_ledger.get("profile", "")).lower()) else "bambu_pla_basic"
-
-    slicing_plan = resolve_slicing_parameters(mode_key, material_name, primary_mesh, primary_dfm, nozzle_mm=nozzle_mm)
-    if quality:
-        slicing_plan["layer_height"] = str(quality)
-        slicing_plan["initial_layer_height"] = "0.16" if float(quality) <= 0.10 else ("0.30" if nozzle_mm > 0.5 else "0.20")
-    if supports_policy == "on" or dual_support_interface:
-        slicing_plan["enable_support"] = 1
-    elif supports_policy == "off":
-        slicing_plan["enable_support"] = 0
-
-    # 3. Smart Auto-Orientation
-    package_inputs = []
-    orient_info = {}
-    orient_mode = "aesthetic" if mode_key == "AESTHETIC_HQ" else "mechanical"
-
-    for idx, (wp, is_step) in enumerate(prepared_inputs):
-        if enable_auto_orient and not is_step:
-            tmp_or = work_out_dir / f"{wp.stem}_orient_{idx}_temp.stl"
-            _, o_res = auto_orient_and_save(str(wp), str(tmp_or), mode=orient_mode, lock_z_axis=lock_z_axis)
-            temp_files.append(tmp_or)
-            package_inputs.append(str(tmp_or))
-            if idx == 0:
-                orient_info = {k: v for k, v in o_res.items() if k != "mesh"}
-                primary_dfm, primary_mesh = run_dfm_audit(str(tmp_or), nozzle_mm=nozzle_mm)
-                slicing_plan = resolve_slicing_parameters(mode_key, material_name, primary_mesh, primary_dfm, nozzle_mm=nozzle_mm)
-                if quality:
-                    slicing_plan["layer_height"] = str(quality)
-                    slicing_plan["initial_layer_height"] = "0.16" if float(quality) <= 0.10 else ("0.30" if nozzle_mm > 0.5 else "0.20")
-                if supports_policy == "on" or dual_support_interface:
-                    slicing_plan["enable_support"] = 1
-                elif supports_policy == "off":
-                    slicing_plan["enable_support"] = 0
-        else:
-            package_inputs.append(str(wp))
-
-    print(f"[*] Engineering Mode:     {slicing_plan['mode_title']}")
-    print(f"[*] Filament / Nozzle:    {material_name} | {nozzle_mm:.1f} mm nozzle")
-    print(f"[*] Layer / Walls:        {slicing_plan['layer_height']} mm | {slicing_plan['wall_loops']} walls | {slicing_plan['infill_density']} {slicing_plan['infill_pattern']}")
-    print(f"[*] Supports / Brim:      Supports={'ON' if slicing_plan['enable_support'] else 'OFF (Self-Supporting)'} | Brim={slicing_plan['brim_type']}")
-    for note in slicing_plan["adaptive_notes"]:
-        print(f"    - {note}")
-
-    # 4. Build Schema-Safe Calibrated P1S Config (Single or Multi-Slot AMS / Dual Breakaway)
-    base_p1s_cfg = load_base_p1s_config()
-    cfg = dict(base_p1s_cfg)
-    proc_diff = set()
-    fil_diff = set()
-    mach_diff = set()
-
-    base_fsg = cfg.get("filament_start_gcode", ["; filament start gcode"])
-    base_fsg_str = base_fsg[0] if isinstance(base_fsg, list) and base_fsg else str(base_fsg)
-
-    slot_metas = [_resolve_filament_meta(material_name, nozzle_mm, primary_ams, base_fsg_str)]
-    object_extruders = None
-
-    if dual_support_interface:
-        # Slot 2: Incompatible breakaway support-interface material (PLA for PETG, PETG for PLA)
-        iface_mat = interface_material or ("bambu_pla_basic" if slot_metas[0]["is_petg"] else "black_petg_hf_calibrated")
-        iface_ams = ams_slot_map.get(requested_slots[1]) if len(requested_slots) > 1 else None
-        slot_metas.append(_resolve_filament_meta(iface_mat, nozzle_mm, iface_ams, base_fsg_str))
-        print(f"[*] Dual Breakaway Interface: Part={slot_metas[0]['mat_type']} (Slot 1) | Interface={slot_metas[1]['mat_type']} (Slot 2, flush=750 mm³)")
-    elif len(requested_slots) > 1:
-        for s_idx in requested_slots[1:]:
-            s_ams = ams_slot_map.get(s_idx)
-            s_led = spool_ledger.get_slot(s_idx) if spool_ledger else None
-            s_mat = material_name
-            if s_led and s_led.get("profile"):
-                s_mat = s_led["profile"]
-            elif s_ams:
-                if "PETG" in s_ams["material"].upper():
-                    s_mat = "black_petg_hf_calibrated"
-                elif "PLA" in s_ams["material"].upper():
-                    s_mat = "bambu_pla_basic"
-            slot_metas.append(_resolve_filament_meta(s_mat, nozzle_mm, s_ams, base_fsg_str))
-        object_extruders = [min(i + 1, len(slot_metas)) for i in range(len(package_inputs))]
-
-    max_swap_slot = max([int(s) for _, s in (color_swaps or [])] or [1])
-    while len(slot_metas) < max_swap_slot:
-        extra_meta = _resolve_filament_meta(material_name, nozzle_mm, None, base_fsg_str)
-        if palette_colors and len(slot_metas) < len(palette_colors):
-            extra_meta["color_hex"] = palette_colors[len(slot_metas)]
-        slot_metas.append(extra_meta)
-    if palette_colors:
-        for i_col, hex_c in enumerate(palette_colors):
-            if i_col < len(slot_metas) and hex_c:
-                slot_metas[i_col]["color_hex"] = hex_c
-
-    primary_meta = slot_metas[0]
-    filament = primary_meta["filament"]
-    nz_cfg = primary_meta.get("nz_cfg", {})
-    ext_cfg = filament.get("extrusion", {})
-    speeds_cfg = filament.get("speed_recommendations_mm_s", {})
-    is_petg = primary_meta["is_petg"]
-    nz_val = float(nozzle_mm)
-    nz_key = f"{nz_val:.1f}"
-    is_02 = abs(nz_val - 0.2) < 0.05
-    is_06 = abs(nz_val - 0.6) < 0.05
-    is_08 = abs(nz_val - 0.8) < 0.05
-
-    # Machine, Cutter Exclusion Zone (0..18 x 0..28 mm) & Arc Fitting
-    cfg["bed_exclude_area"] = ["0x0", "18x0", "18x28", "0x28"]
-    set_bambu_cfg(cfg, "printer_model", "Bambu Lab P1S")
-    set_bambu_cfg(cfg, "printer_structure", "corexy")
-    set_bambu_cfg(cfg, "curr_bed_type", "Textured PEI Plate")
-    set_bambu_cfg(cfg, "exclude_object", "1", proc_diff)
-    set_bambu_cfg(cfg, "enable_arc_fitting", "0" if brick_layers else "1", proc_diff)
-    set_bambu_cfg(cfg, "resolution", "0.012", proc_diff)
-    if print_sequence == "by-object":
-        set_bambu_cfg(cfg, "print_sequence", "by object", proc_diff)
-        if len(package_inputs) > 1 and primary_mesh is not None and primary_mesh.extents[2] > 34.0:
-            print(
-                f"    [!] Warning: print_sequence='by-object' with part height {primary_mesh.extents[2]:.1f} mm "
-                "(> 34 mm P1S X-rod clearance) — verify object spacing!"
+        def _aggregate_dfm(dfms: list[dict]) -> dict:
+            if len(dfms) <= 1:
+                return dfms[0]
+            agg = json.loads(json.dumps(dfms[0]))
+            agg["overhangs"]["needs_external_supports"] = any(
+                d.get("overhangs", {}).get("needs_external_supports", False) for d in dfms
             )
-    else:
-        set_bambu_cfg(cfg, "print_sequence", "by layer", proc_diff)
+            agg["overhangs"]["external_overhang_area_mm2"] = round(
+                sum(float(d.get("overhangs", {}).get("external_overhang_area_mm2", 0.0)) for d in dfms), 2
+            )
+            agg["overhangs"]["internal_ceiling_area_mm2"] = round(
+                sum(float(d.get("overhangs", {}).get("internal_ceiling_area_mm2", 0.0)) for d in dfms), 2
+            )
+            agg["cavities"]["has_internal_cavity"] = any(
+                d.get("cavities", {}).get("has_internal_cavity", False) for d in dfms
+            )
+            agg["needs_brim"] = any(d.get("needs_brim", False) for d in dfms)
+            return agg
 
-    if is_02 or is_06 or is_08:
-        default_proc = {"0.2": "0.10mm Standard @BBL X1C 0.2 nozzle", "0.6": "0.24mm Standard @BBL X1C 0.6 nozzle", "0.8": "0.32mm Standard @BBL X1C 0.8 nozzle"}[nz_key]
-        proc_id = str(nz_cfg.get("process_settings_id", default_proc))
-        printer_id = f"Bambu Lab P1S {nz_key} nozzle"
-        set_bambu_cfg(cfg, "printer_settings_id", printer_id)
-        set_bambu_cfg(cfg, "printer_variant", nz_key)
-        set_bambu_cfg(cfg, "nozzle_diameter", nz_key)
-        set_bambu_cfg(cfg, "retraction_length", "0.4" if is_02 else ("1.4" if is_06 else "0.8"))
-        set_bambu_cfg(cfg, "max_layer_height", str(nz_cfg.get("max_layer_height_mm", "0.14" if is_02 else ("0.42" if is_06 else "0.56"))))
-        set_bambu_cfg(cfg, "min_layer_height", str(nz_cfg.get("min_layer_height_mm", "0.06" if is_02 else ("0.12" if is_06 else "0.16"))))
-        tmpl_path = P1S_START_GCODE_TEMPLATES.get(nz_key)
-        if tmpl_path and tmpl_path.exists():
-            s_gc = json.loads(tmpl_path.read_text(encoding="utf-8")).get("machine_start_gcode")
-            if s_gc:
-                cfg["machine_start_gcode"] = str(s_gc)
-        cfg["inherits_group"] = [proc_id] + [m["fil_id"] for m in slot_metas] + [printer_id]
-        cfg["compatible_printers"] = [printer_id]
-        cfg["print_compatible_printers"] = [
-            f"Bambu Lab X1 Carbon {nz_key} nozzle",
-            f"Bambu Lab X1 {nz_key} nozzle",
-            printer_id,
-            f"Bambu Lab X1E {nz_key} nozzle",
-        ]
-        cfg["upward_compatible_machine"] = [
-            f"Bambu Lab P1P {nz_key} nozzle",
-            f"Bambu Lab X1 {nz_key} nozzle",
-            f"Bambu Lab X1 Carbon {nz_key} nozzle",
-            f"Bambu Lab X1E {nz_key} nozzle",
-        ]
-        default_lw = {"0.2": "0.22", "0.6": "0.62", "0.8": "0.82"}[nz_key]
-        lw_main = str(nz_cfg.get("line_width_mm", default_lw))
-        for lw_key in [
-            "line_width", "outer_wall_line_width", "inner_wall_line_width",
-            "initial_layer_line_width", "internal_solid_infill_line_width",
-            "sparse_infill_line_width", "top_surface_line_width", "support_line_width",
-            "skeleton_infill_line_width", "skin_infill_line_width",
-        ]:
-            set_bambu_cfg(cfg, lw_key, lw_main, proc_diff)
-        if "initial_layer_line_width_mm" in nz_cfg:
-            set_bambu_cfg(cfg, "initial_layer_line_width", str(nz_cfg["initial_layer_line_width_mm"]), proc_diff)
-        elif is_02:
-            set_bambu_cfg(cfg, "initial_layer_line_width", "0.25", proc_diff)
-        default_top_lw = {"0.2": "0.20", "0.6": "0.56", "0.8": "0.74"}[nz_key]
-        set_bambu_cfg(cfg, "top_surface_line_width", str(nz_cfg.get("top_surface_line_width_mm", default_top_lw)), proc_diff)
-        set_bambu_cfg(cfg, "top_shell_thickness", str(nz_cfg.get("top_shell_thickness_mm", "0.96" if not is_08 else "1.28")), proc_diff)
-    else:
-        lh_val = float(slicing_plan["layer_height"])
-        if abs(lh_val - 0.08) < 0.01:
-            proc_id = "0.08mm Extra Fine @BBL P1P"
-        elif abs(lh_val - 0.12) < 0.01:
-            proc_id = "0.12mm Fine @BBL P1P"
-        elif abs(lh_val - 0.16) < 0.01:
-            proc_id = "0.16mm Optimal @BBL P1P"
-        elif abs(lh_val - 0.24) < 0.01:
-            proc_id = "0.24mm Draft @BBL P1P"
+        def _apply_plan_overrides(plan: dict, nz_val_in: float) -> dict:
+            max_lh = 0.14 if abs(nz_val_in - 0.2) < 0.05 else (0.42 if abs(nz_val_in - 0.6) < 0.05 else (0.56 if abs(nz_val_in - 0.8) < 0.05 else 0.28))
+            if quality:
+                q_val = min(float(quality), max_lh)
+                plan["layer_height"] = f"{q_val:.2f}"
+                raw_init = 0.10 if abs(nz_val_in - 0.2) < 0.05 else (0.16 if q_val <= 0.10 else (0.30 if nz_val_in > 0.5 else 0.20))
+                plan["initial_layer_height"] = f"{min(raw_init, max_lh):.2f}"
+            if supports_policy == "on" or dual_support_interface:
+                plan["enable_support"] = 1
+            elif supports_policy == "off":
+                plan["enable_support"] = 0
+            return plan
+
+        agg_dfm = _aggregate_dfm(all_dfms)
+
+        # 2. Resolve Engineering Mode & Calibrated Parameters
+        if mode == "auto" and user_prompt:
+            mode_key, detected_mat, _ = analyze_user_prompt(user_prompt)
+            if material_name in ("black_petg_hf_calibrated", "bambu_petg_basic") and detected_mat:
+                material_name = detected_mat
+        elif mode.upper() in ENGINEERING_MODES:
+            mode_key = mode.upper()
+        elif mode.lower() in ["aesthetic", "hq", "figure"]:
+            mode_key = "AESTHETIC_HQ"
+        elif mode.lower() in ["mechanical", "strength", "power"]:
+            mode_key = "MECHANICAL_STRENGTH"
+        elif mode.lower() in ["precision", "fit", "threads"]:
+            mode_key = "PRECISION_FIT"
+        elif mode.lower() in ["draft", "fast"]:
+            mode_key = "FAST_DRAFT"
         else:
-            proc_id = "0.20mm Standard @BBL P1P"
+            mode_key = "PRECISION_FIT" if agg_dfm["cavities"]["has_internal_cavity"] else "MECHANICAL_STRENGTH"
 
-        set_bambu_cfg(cfg, "printer_settings_id", "Bambu Lab P1S 0.4 nozzle")
-        set_bambu_cfg(cfg, "printer_variant", "0.4")
-        set_bambu_cfg(cfg, "nozzle_diameter", "0.4")
-        cfg["inherits_group"] = [proc_id] + [m["fil_id"] for m in slot_metas] + ["Bambu Lab P1S 0.4 nozzle"]
-        cfg["compatible_printers"] = ["Bambu Lab P1S 0.4 nozzle"]
-        for lw_key in [
-            "line_width", "outer_wall_line_width", "inner_wall_line_width",
-            "internal_solid_infill_line_width", "sparse_infill_line_width",
-            "top_surface_line_width", "support_line_width",
-            "skeleton_infill_line_width", "skin_infill_line_width",
-        ]:
-            set_bambu_cfg(cfg, lw_key, "0.42", proc_diff)
-        if "top_surface_line_width_mm" in nz_cfg:
-            set_bambu_cfg(cfg, "top_surface_line_width", str(nz_cfg["top_surface_line_width_mm"]), proc_diff)
-        set_bambu_cfg(cfg, "initial_layer_line_width", "0.50", proc_diff)
-        if is_petg:
-            set_bambu_cfg(cfg, "initial_layer_speed", str(speeds_cfg.get("first_layer", 35)), proc_diff)
-            set_bambu_cfg(cfg, "initial_layer_infill_speed", str(speeds_cfg.get("first_layer_infill", 45)), proc_diff)
+        # Query Live AMS Slots BEFORE resolving filaments if --ams-slot or --ams-slots is provided
+        requested_slots = ams_slots if ams_slots else ([ams_slot] if ams_slot else [])
+        ams_slot_map = {}
+        if requested_slots:
+            try:
+                from bambu_p1s_client import BambuP1SClient
+                client = BambuP1SClient(printer=printer_key)
+                summary = client.get_formatted_summary()
+                for s in summary.get("ams_slots", []):
+                    if s.get("slot") in requested_slots:
+                        ams_slot_map[int(s["slot"])] = s
+                        print(
+                            f"[*] Live AMS Slot {s['slot']} synced: {s['material']} "
+                            f"({s['color_hex']}, Hum={summary.get('ams_humidity')}/5 {summary.get('ams_humidity_grade')})"
+                        )
+                for w in summary.get("warnings", []):
+                    print(f"    [!] AMS Telemetry Warning: {w}")
+            except Exception as ex:
+                print(f"[!] Note: Live AMS telemetry unreachable ({ex}); using local profile '{material_name}'.")
 
-    if nz_cfg or is_06:
-        set_bambu_cfg(cfg, "top_surface_pattern", str(nz_cfg.get("top_surface_pattern", "monotonic")), proc_diff)
-        set_bambu_cfg(cfg, "infill_wall_overlap", str(nz_cfg.get("infill_wall_overlap", "25%")), proc_diff)
-        set_bambu_cfg(cfg, "top_solid_infill_flow_ratio", str(nz_cfg.get("top_solid_infill_flow_ratio", "0.99" if is_06 else "0.97")), proc_diff)
-        rbw = str(nz_cfg.get("retract_before_wipe", "70%" if is_06 else "0%"))
-        set_bambu_cfg(cfg, "retract_before_wipe", [rbw, rbw], proc_diff)
-        set_bambu_cfg(cfg, "filament_retract_before_wipe", [rbw, rbw], fil_diff)
-        sm_t = str(nz_cfg.get("small_perimeter_threshold_mm", "6.5"))
-        sm_s = str(nz_cfg.get("small_perimeter_speed", "40%"))
-        set_bambu_cfg(cfg, "small_perimeter_threshold", [sm_t, sm_t], proc_diff)
-        set_bambu_cfg(cfg, "small_perimeter_speed", [sm_s, sm_s], proc_diff)
-        o2 = str(nz_cfg.get("overhang_2_4_speed", "30"))
-        o3 = str(nz_cfg.get("overhang_3_4_speed", "15"))
-        o4 = str(nz_cfg.get("overhang_4_4_speed", "10"))
-        set_bambu_cfg(cfg, "overhang_2_4_speed", [o2, o2], proc_diff)
-        set_bambu_cfg(cfg, "overhang_3_4_speed", [o3, o3], proc_diff)
-        set_bambu_cfg(cfg, "overhang_4_4_speed", [o4, o4], proc_diff)
-        set_bambu_cfg(cfg, "seam_gap", str(nz_cfg.get("seam_gap", "10%")), proc_diff)
+        ledger_path = get_ledger_path(printer_key)
+        primary_ams = ams_slot_map.get(requested_slots[0]) if requested_slots else None
+        primary_ledger = spool_ledger.get_slot(requested_slots[0], path=ledger_path) if (spool_ledger and requested_slots) else None
+        if material_name == "auto":
+            if primary_ledger and primary_ledger.get("profile"):
+                material_name = primary_ledger["profile"]
+                print(f"[*] Spool Ledger Auto-Profile (Slot {requested_slots[0]}): '{material_name}'")
+            elif primary_ams and "PLA" in primary_ams["material"].upper():
+                material_name = "bambu_pla_basic"
+            else:
+                material_name = "petg_rapid_black_bs29_v2"
+        elif primary_ams:
+            if "PETG" in primary_ams["material"].upper() and "pla" in material_name.lower():
+                material_name = primary_ledger["profile"] if (primary_ledger and "petg" in str(primary_ledger.get("profile", "")).lower()) else "petg_rapid_black_bs29_v2"
+            elif "PLA" in primary_ams["material"].upper() and "petg" in material_name.lower():
+                material_name = primary_ledger["profile"] if (primary_ledger and "pla" in str(primary_ledger.get("profile", "")).lower()) else "bambu_pla_basic"
 
-    # Zero-Warning 3-Key Process Synchronization
-    set_bambu_cfg(cfg, "print_settings_id", proc_id)
-    set_bambu_cfg(cfg, "process_settings_id", proc_id)
-    set_bambu_cfg(cfg, "default_print_profile", proc_id)
+        slicing_plan = _apply_plan_overrides(
+            resolve_slicing_parameters(mode_key, material_name, primary_mesh, agg_dfm, nozzle_mm=nozzle_mm),
+            float(nozzle_mm),
+        )
 
-    effective_ams_eco = ams_eco and not dual_support_interface
+        # 3. Smart Auto-Orientation (works on BOTH .stl/.3mf AND tessellated .step!)
+        package_inputs = []
+        orient_info = {}
+        orient_mode = "aesthetic" if mode_key == "AESTHETIC_HQ" else "mechanical"
+        oriented_dfms = []
+        oriented_meshes = []
 
-    # Expand 1..N filament slot arrays cleanly
-    _expand_filament_arrays(
-        cfg,
-        slot_metas,
-        fil_diff,
-        ams_eco=effective_ams_eco,
-        scarf_type=scarf_seam if scarf_seam != "off" else "none",
-        cooling_logic=cooling_logic,
-    )
+        for idx, (wp, _is_step) in enumerate(prepared_inputs):
+            if enable_auto_orient:
+                tmp_or = work_out_dir / f"{wp.stem}_orient_{idx}_{os.getpid()}_temp.stl"
+                _, o_res = auto_orient_and_save(str(wp), str(tmp_or), mode=orient_mode, lock_z_axis=lock_z_axis, printer=printer_key, dual_nozzle=dual_zone)
+                temp_files.append(tmp_or)
+                package_inputs.append(str(tmp_or))
+                o_dfm, o_mesh = run_dfm_audit(str(tmp_or), nozzle_mm=nozzle_mm, printer=printer_key, dual_nozzle=dual_zone)
+                oriented_dfms.append(o_dfm)
+                oriented_meshes.append(o_mesh)
+                if idx == 0:
+                    orient_info = {k: v for k, v in o_res.items() if k != "mesh"}
+                    primary_dfm, primary_mesh = o_dfm, o_mesh
+            else:
+                package_inputs.append(str(wp))
+                oriented_dfms.append(all_dfms[idx])
+                oriented_meshes.append(all_meshes[idx])
 
-    if effective_ams_eco:
-        set_bambu_cfg(cfg, "flush_into_infill", "1", proc_diff)
-        mach_diff.add("long_retractions_when_cut")
-        mach_diff.add("retraction_distances_when_cut")
+        if enable_auto_orient and oriented_dfms:
+            agg_dfm = _aggregate_dfm(oriented_dfms)
+            slicing_plan = _apply_plan_overrides(
+                resolve_slicing_parameters(mode_key, material_name, primary_mesh, agg_dfm, nozzle_mm=nozzle_mm),
+                float(nozzle_mm),
+            )
 
-    zhop_mm = primary_meta["zhop_mm"]
-    raw_zhop_proc = str(nz_cfg.get("z_hop_type", ext_cfg.get("z_hop_type_06mm", "Slope Lift") if (is_06 and is_petg) else ext_cfg.get("process_z_hop_type", "Spiral Lift")))
-    zhop_proc_type = {
-        "Spiral": "Spiral Lift",
-        "Normal": "Normal Lift",
-        "Slope": "Slope Lift",
-        "Auto": "Auto Lift",
-    }.get(raw_zhop_proc, raw_zhop_proc)
+        print(f"[*] Engineering Mode:     {slicing_plan['mode_title']}")
+        print(f"[*] Filament / Nozzle:    {material_name} | {nozzle_mm:.1f} mm nozzle")
+        print(f"[*] Layer / Walls:        {slicing_plan['layer_height']} mm | {slicing_plan['wall_loops']} walls | {slicing_plan['infill_density']} {slicing_plan['infill_pattern']}")
+        print(f"[*] Supports / Brim:      Supports={'ON' if slicing_plan['enable_support'] else 'OFF (Self-Supporting)'} | Brim={slicing_plan['brim_type']}")
+        for note in slicing_plan["adaptive_notes"]:
+            print(f"    - {note}")
 
-    # Geometry, Walls, Speeds, Infill, Bridges, Z-Hop & Brim
-    set_bambu_cfg(cfg, "xy_hole_compensation", str(ext_cfg.get("xy_hole_compensation_mm", 0)), proc_diff)
-    set_bambu_cfg(cfg, "xy_contour_compensation", str(ext_cfg.get("xy_contour_compensation_mm", 0)), proc_diff)
-    set_bambu_cfg(cfg, "layer_height", slicing_plan["layer_height"], proc_diff)
-    set_bambu_cfg(cfg, "initial_layer_print_height", slicing_plan["initial_layer_height"], proc_diff)
-    set_bambu_cfg(cfg, "wall_loops", slicing_plan["wall_loops"], proc_diff)
-    set_bambu_cfg(cfg, "bottom_shell_layers", str(nz_cfg.get("bottom_shell_layers", slicing_plan["bottom_shells"])), proc_diff)
-    set_bambu_cfg(cfg, "top_shell_layers", str(nz_cfg.get("top_shell_layers", slicing_plan["top_shells"])), proc_diff)
-    set_bambu_cfg(cfg, "wall_generator", "classic" if brick_layers else slicing_plan["wall_generator"], proc_diff)
-    set_bambu_cfg(cfg, "precise_outer_wall", slicing_plan["precise_outer_wall"], proc_diff)
-    set_bambu_cfg(cfg, "reduce_crossing_wall", slicing_plan["reduce_crossing_wall"], proc_diff)
+        # 4. Build Schema-Safe Calibrated P1S Config (Single or Multi-Slot AMS / Dual Breakaway)
+        cfg = dict(base_p1s_cfg)
+        proc_diff = set()
+        fil_diff = set()
+        mach_diff = set()
 
-    if scarf_seam != "off":
-        set_bambu_cfg(cfg, "has_scarf_joint_seam", "1", proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_type", scarf_seam, proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_conditional", "1", proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_entire_loop", "0", proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_inner_walls", "1", proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_min_length", "10", proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_start_height", "10%", proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_steps", "10", proc_diff)
-        set_bambu_cfg(cfg, "seam_slope_gap", "0", proc_diff)
-        set_bambu_cfg(cfg, "apply_scarf_seam_on_circles", "1", proc_diff)
-        set_bambu_cfg(cfg, "override_filament_scarf_seam_setting", "1", proc_diff)
+        base_fsg = cfg.get("filament_start_gcode", ["; filament start gcode"])
+        base_fsg_str = base_fsg[0] if isinstance(base_fsg, list) and base_fsg else str(base_fsg)
 
-    if ironing != "off":
-        iron_map = {"top": "top", "topmost": "topmost", "all": "all solid"}
-        set_bambu_cfg(cfg, "ironing_type", iron_map.get(ironing, "topmost"), proc_diff)
-        set_bambu_cfg(cfg, "ironing_pattern", "rectilinear", proc_diff)
-        set_bambu_cfg(cfg, "ironing_speed", "30", proc_diff)
-        set_bambu_cfg(cfg, "ironing_spacing", "0.15", proc_diff)
-        set_bambu_cfg(cfg, "ironing_inset", "0.21", proc_diff)
-        set_bambu_cfg(cfg, "ironing_flow", "18%" if is_petg else "20%", proc_diff)
+        slot_metas = [
+            _resolve_filament_meta(
+                material_name, nozzle_mm, primary_ams, base_fsg_str,
+                printer=printer_key, chamber_temp_override=chamber_temp,
+            )
+        ]
+        object_extruders = None
 
-    if fuzzy_skin != "none":
-        set_bambu_cfg(cfg, "fuzzy_skin", fuzzy_skin, proc_diff)
-        set_bambu_cfg(cfg, "fuzzy_skin_point_distance", str(fuzzy_dist), proc_diff)
-        set_bambu_cfg(cfg, "fuzzy_skin_thickness", str(fuzzy_thick), proc_diff)
-        set_bambu_cfg(cfg, "fuzzy_skin_noise_type", str(fuzzy_noise or "classic"), proc_diff)
-        set_bambu_cfg(cfg, "fuzzy_skin_scale", str(fuzzy_scale), proc_diff)
-        set_bambu_cfg(cfg, "fuzzy_skin_octaves", str(int(fuzzy_octaves)), proc_diff)
-        set_bambu_cfg(cfg, "fuzzy_skin_persistence", str(fuzzy_persistence), proc_diff)
+        if dual_support_interface:
+            iface_mat = interface_material or ("bambu_pla_basic" if slot_metas[0]["is_petg"] else "petg_rapid_black_bs29_v2")
+            iface_ams = ams_slot_map.get(requested_slots[1]) if len(requested_slots) > 1 else None
+            iface_meta = _resolve_filament_meta(
+                iface_mat, nozzle_mm, iface_ams, base_fsg_str,
+                printer=printer_key, chamber_temp_override=chamber_temp,
+            )
+            if slot_metas[0]["is_petg"]:
+                iface_meta["aux_fan"] = "0"
+                iface_meta["exhaust_fan"] = slot_metas[0]["exhaust_fan"]
+                if not is_x2d:
+                    iface_meta["start_gcode"] = _build_filament_start_gcode(
+                        filament_name=iface_meta["filament"]["name"],
+                        mat_type=iface_meta["mat_type"],
+                        exhaust_pct=float(iface_meta["exhaust_fan"]),
+                        pa_k=iface_meta["pa_k"],
+                        inject_m900=False,
+                        nz_key=f"{float(nozzle_mm):.1f}",
+                        nozzle_mat=iface_meta["nozzle_material"],
+                    )
+            slot_metas.append(iface_meta)
+            purge_lbl = "0 mm^3 dual-nozzle!" if is_x2d else "flush=750 mm^3"
+            print(f"[*] Dual Breakaway Interface: Part={slot_metas[0]['mat_type']} (Slot 1) | Interface={slot_metas[1]['mat_type']} (Slot 2, {purge_lbl})")
+        elif len(requested_slots) > 1:
+            for s_idx in requested_slots[1:]:
+                s_ams = ams_slot_map.get(s_idx)
+                s_led = spool_ledger.get_slot(s_idx, path=ledger_path) if spool_ledger else None
+                s_mat = material_name
+                if s_led and s_led.get("profile"):
+                    s_mat = s_led["profile"]
+                elif s_ams:
+                    if "PETG" in s_ams["material"].upper():
+                        s_mat = "petg_rapid_black_bs29_v2"
+                    elif "PLA" in s_ams["material"].upper():
+                        s_mat = "bambu_pla_basic"
+                slot_metas.append(
+                    _resolve_filament_meta(
+                        s_mat, nozzle_mm, s_ams, base_fsg_str,
+                        printer=printer_key, chamber_temp_override=chamber_temp,
+                    )
+                )
+            object_extruders = [min(i + 1, len(slot_metas)) for i in range(len(package_inputs))]
 
-    # Bambu Studio 2.9+ Surface Quality & Structural Features
-    bs29_cfg = filament.get("bs29_features", {})
-    eff_seam_away = seam_away_overhangs if seam_away_overhangs is not None else bool(bs29_cfg.get("seam_placement_away_from_overhangs", True))
-    if eff_seam_away:
-        set_bambu_cfg(cfg, "seam_placement_away_from_overhangs", "1", proc_diff)
+        max_swap_slot = max([int(s) for _, s in (color_swaps or [])] or [1])
+        while len(slot_metas) < max_swap_slot:
+            extra_meta = _resolve_filament_meta(
+                material_name, nozzle_mm, None, base_fsg_str,
+                printer=printer_key, chamber_temp_override=chamber_temp,
+            )
+            if palette_colors and len(slot_metas) < len(palette_colors):
+                extra_meta["color_hex"] = palette_colors[len(slot_metas)]
+            slot_metas.append(extra_meta)
+        if palette_colors:
+            for i_col, hex_c in enumerate(palette_colors):
+                if i_col < len(slot_metas) and hex_c:
+                    slot_metas[i_col]["color_hex"] = hex_c
 
-    eff_cb = counterbore_bridging if counterbore_bridging is not None else str(bs29_cfg.get("counterbore_hole_bridging", "none"))
-    if eff_cb and eff_cb != "none":
-        set_bambu_cfg(cfg, "counterbore_hole_bridging", eff_cb, proc_diff)
+        primary_meta = slot_metas[0]
+        filament = primary_meta["filament"]
+        nz_cfg = primary_meta.get("nz_cfg", {})
+        ext_cfg = filament.get("extrusion", {})
+        speeds_cfg = filament.get("speed_recommendations_mm_s", {})
+        is_petg = primary_meta["is_petg"]
+        nz_val = float(nozzle_mm)
+        nz_key = f"{nz_val:.1f}"
+        is_02 = abs(nz_val - 0.2) < 0.05
+        is_06 = abs(nz_val - 0.6) < 0.05
+        is_08 = abs(nz_val - 0.8) < 0.05
 
-    eff_alt_wall = alternate_extra_wall if alternate_extra_wall is not None else bool(bs29_cfg.get("alternate_extra_wall", False))
-    if eff_alt_wall:
-        set_bambu_cfg(cfg, "alternate_extra_wall", "1", proc_diff)
+        # Honor explicit profile layer height / initial layer height / elephant foot when user didn't pass --quality
+        if not quality:
+            if "layer_height_mm" in nz_cfg:
+                slicing_plan["layer_height"] = f"{float(nz_cfg['layer_height_mm']):.2f}"
+            if "initial_layer_height_mm" in nz_cfg:
+                slicing_plan["initial_layer_height"] = f"{float(nz_cfg['initial_layer_height_mm']):.2f}"
+        if "elefant_foot_compensation_mm" in nz_cfg:
+            slicing_plan["elefant_foot_compensation"] = str(nz_cfg["elefant_foot_compensation_mm"])
 
-    eff_embed = embed_wall_infill if embed_wall_infill is not None else bool(bs29_cfg.get("embedding_wall_into_infill", False))
-    if eff_embed:
-        set_bambu_cfg(cfg, "embedding_wall_into_infill", "1", proc_diff)
+        # Machine, Exclusion Zone & Arc Fitting (P1S or X2D)
+        cfg["bed_exclude_area"] = list(printer_spec["bed_exclude_area"])
+        set_bambu_cfg(cfg, "printer_model", printer_spec["printer_model"])
+        set_bambu_cfg(cfg, "printer_structure", "corexy")
+        set_bambu_cfg(cfg, "curr_bed_type", "Textured PEI Plate")
+        set_bambu_cfg(cfg, "exclude_object", "1", proc_diff)
+        set_bambu_cfg(cfg, "enable_arc_fitting", "0" if (brick_layers or z_contouring) else "1", proc_diff)
+        set_bambu_cfg(cfg, "resolution", "0.012", proc_diff)
 
-    eff_sup_iron = support_ironing if support_ironing is not None else bool(bs29_cfg.get("enable_support_ironing", False))
-    if eff_sup_iron and slicing_plan["enable_support"]:
-        set_bambu_cfg(cfg, "enable_support_ironing", "1", proc_diff)
-        set_bambu_cfg(cfg, "support_ironing_pattern", str(bs29_cfg.get("support_ironing_pattern", "zig-zag")), proc_diff)
-        set_bambu_cfg(cfg, "support_ironing_flow", str(bs29_cfg.get("support_ironing_flow", "10%")), proc_diff)
-        set_bambu_cfg(cfg, "support_ironing_spacing", str(bs29_cfg.get("support_ironing_spacing", "0.15")), proc_diff)
-        set_bambu_cfg(cfg, "support_ironing_speed", str(bs29_cfg.get("support_ironing_speed", "30")), proc_diff)
-        set_bambu_cfg(cfg, "support_ironing_inset", str(bs29_cfg.get("support_ironing_inset", "0")), proc_diff)
-    set_bambu_cfg(cfg, "outer_wall_speed", str(nz_cfg.get("outer_wall_speed", "90" if (is_06 and is_petg) else slicing_plan["outer_wall_speed"])), proc_diff)
-    if "outer_wall_acceleration" in nz_cfg:
-        set_bambu_cfg(cfg, "outer_wall_acceleration", str(nz_cfg["outer_wall_acceleration"]), proc_diff)
-    set_bambu_cfg(cfg, "inner_wall_speed", str(nz_cfg.get("inner_wall_speed", slicing_plan["inner_wall_speed"])), proc_diff)
-    set_bambu_cfg(cfg, "sparse_infill_speed", str(nz_cfg.get("sparse_infill_speed", "145" if is_06 else "240")), proc_diff)
-    set_bambu_cfg(cfg, "internal_solid_infill_speed", str(nz_cfg.get("internal_solid_infill_speed", "85" if is_06 else "220")), proc_diff)
-    set_bambu_cfg(cfg, "top_surface_speed", str(nz_cfg.get("top_surface_speed", "70" if is_06 else "120")), proc_diff)
-    set_bambu_cfg(cfg, "bridge_speed", str(nz_cfg.get("bridge_speed", "20" if is_06 else slicing_plan["bridge_speed"])), proc_diff)
-    set_bambu_cfg(cfg, "bridge_flow", str(nz_cfg.get("bridge_flow", "0.92" if is_06 else slicing_plan["bridge_flow"])), proc_diff)
-    set_bambu_cfg(cfg, "sparse_infill_density", slicing_plan["infill_density"], proc_diff)
-    set_bambu_cfg(cfg, "sparse_infill_pattern", slicing_plan["infill_pattern"], proc_diff)
-    set_bambu_cfg(cfg, "seam_position", "back", proc_diff)
-    set_bambu_cfg(cfg, "elefant_foot_compensation", slicing_plan["elefant_foot_compensation"], proc_diff)
-    set_bambu_cfg(cfg, "z_hop", zhop_mm, proc_diff)
-    set_bambu_cfg(cfg, "z_hop_types", zhop_proc_type, proc_diff)
-    reduce_infill_val = str(ext_cfg.get("reduce_infill_retraction", 0))
-    set_bambu_cfg(cfg, "reduce_infill_retraction", reduce_infill_val, proc_diff)
-    if reduce_infill_val == "0":
-        set_bambu_cfg(cfg, "reduce_infill_retraction_mode", "Disabled", proc_diff)
-    set_bambu_cfg(cfg, "brim_type", slicing_plan["brim_type"], proc_diff)
-    set_bambu_cfg(cfg, "brim_width", slicing_plan["brim_width"], proc_diff)
-    set_bambu_cfg(cfg, "brim_object_gap", slicing_plan["brim_object_gap"], proc_diff)
+        # Nozzle material type (stainless_steel vs hardened_steel)
+        nozzle_mat = primary_meta.get("nozzle_material", "stainless_steel" if is_02 else "hardened_steel")
+        if not is_x2d and nozzle_mat in ("stainless_steel", "hardened_steel", "brass"):
+            set_bambu_cfg(cfg, "nozzle_type", nozzle_mat, mach_diff)
 
-    # Smart Supports + Internal Cavity Protection + True 2-Slot Breakaway Interface
-    set_bambu_cfg(cfg, "enable_support", slicing_plan["enable_support"], proc_diff)
-    set_bambu_cfg(cfg, "support_on_build_plate_only", slicing_plan["support_on_build_plate_only"], proc_diff)
-    set_bambu_cfg(cfg, "support_type", slicing_plan["support_type"], proc_diff)
-    set_bambu_cfg(cfg, "support_style", slicing_plan["support_style"], proc_diff)
-    set_bambu_cfg(cfg, "tree_support_wall_count", slicing_plan["tree_support_wall_count"], proc_diff)
-    set_bambu_cfg(cfg, "tree_support_branch_angle", "45", proc_diff)
-    set_bambu_cfg(cfg, "support_threshold_angle", slicing_plan["support_angle"], proc_diff)
-    if dual_support_interface:
-        set_bambu_cfg(cfg, "support_filament", "0", proc_diff)
-        set_bambu_cfg(cfg, "support_interface_filament", "2", proc_diff)
-        set_bambu_cfg(cfg, "support_top_z_distance", "0", proc_diff)
-        set_bambu_cfg(cfg, "support_bottom_z_distance", "0", proc_diff)
-        set_bambu_cfg(cfg, "support_interface_bottom_layers", "2", proc_diff)
-        set_bambu_cfg(cfg, "support_interface_top_layers", "2", proc_diff)
-        set_bambu_cfg(cfg, "support_interface_spacing", "0", proc_diff)
-        set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
-        set_bambu_cfg(cfg, "prime_tower_line_ironing", "1", proc_diff)
-        set_bambu_cfg(cfg, "prime_tower_side_scrape", "1", proc_diff)
-    else:
-        set_bambu_cfg(cfg, "support_top_z_distance", slicing_plan["support_top_z_distance"], proc_diff)
+        if print_sequence == "by-object":
+            set_bambu_cfg(cfg, "print_sequence", "by object", proc_diff)
+            max_z_all = max((float(m.extents[2]) for m in oriented_meshes if m is not None), default=0.0)
+            x_rod_lim = float(printer_spec["x_rod_clearance_mm"])
+            if len(package_inputs) > 1 and max_z_all > x_rod_lim:
+                print(
+                    f"    [!] Warning: print_sequence='by-object' with part height {max_z_all:.1f} mm "
+                    f"(> {x_rod_lim:.1f} mm {printer_spec['display_name']} X-rod clearance) -- verify object spacing!"
+                )
+        else:
+            set_bambu_cfg(cfg, "print_sequence", "by layer", proc_diff)
 
-    if color_swaps and len(slot_metas) > 1:
-        set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
+        if is_x2d:
+            lh_val = float(slicing_plan["layer_height"])
+            x2d_proc_04 = {
+                0.08: "0.08mm High Quality @BBL X2D",
+                0.12: "0.12mm High Quality @BBL X2D",
+                0.16: "0.16mm Standard @BBL X2D",
+                0.20: "0.20mm Standard @BBL X2D",
+                0.24: "0.24mm Standard @BBL X2D",
+            }
+            if is_02 or is_06 or is_08:
+                proc_id = printer_spec["default_process_by_nozzle"][nz_key]
+            else:
+                closest_lh = min(x2d_proc_04.keys(), key=lambda x: abs(x - lh_val))
+                proc_id = x2d_proc_04[closest_lh]
+            printer_id = f"Bambu Lab X2D {nz_key} nozzle"
+            set_bambu_cfg(cfg, "printer_settings_id", printer_id)
+            set_bambu_cfg(cfg, "printer_variant", nz_key)
+            cfg["nozzle_diameter"] = [nz_key, nz_key]
+            cfg["extruder_nozzle_diameter"] = [nz_key, nz_key]
+            max_lh_str = str(nz_cfg.get("max_layer_height_mm", {"0.2": "0.14", "0.4": "0.28", "0.6": "0.42", "0.8": "0.56"}[nz_key]))
+            min_lh_str = str(nz_cfg.get("min_layer_height_mm", {"0.2": "0.06", "0.4": "0.08", "0.6": "0.12", "0.8": "0.16"}[nz_key]))
+            cfg["max_layer_height"] = [max_lh_str, max_lh_str]
+            cfg["min_layer_height"] = [min_lh_str, min_lh_str]
+            mach_diff.add("max_layer_height")
+            mach_diff.add("min_layer_height")
+            cfg["inherits_group"] = [proc_id] + [m["fil_id"] for m in slot_metas] + [printer_id]
+            cfg["compatible_printers"] = [printer_id]
+            cfg["print_compatible_printers"] = [printer_id]
+            cfg["upward_compatible_machine"] = [
+                f"Bambu Lab A1 {nz_key} nozzle",
+                f"Bambu Lab P2S {nz_key} nozzle",
+                f"Bambu Lab H2S {nz_key} nozzle",
+                f"Bambu Lab H2D {nz_key} nozzle",
+            ]
+            dd_ret = primary_meta["retract_len"]
+            bw_ret = primary_meta.get("bowden_retract_len", "2")
+            cfg["retraction_length"] = [dd_ret, dd_ret, dd_ret, bw_ret, bw_ret, bw_ret]
+            mach_diff.add("retraction_length")
+            default_lw = {"0.2": "0.22", "0.4": "0.42", "0.6": "0.62", "0.8": "0.82"}[nz_key]
+            lw_main = str(nz_cfg.get("line_width_mm", default_lw))
+            for lw_key in [
+                "line_width", "outer_wall_line_width", "inner_wall_line_width",
+                "internal_solid_infill_line_width", "sparse_infill_line_width",
+                "top_surface_line_width", "support_line_width",
+                "skeleton_infill_line_width", "skin_infill_line_width",
+            ]:
+                set_bambu_cfg(cfg, lw_key, lw_main, proc_diff)
+            set_bambu_cfg(cfg, "initial_layer_line_width", str(nz_cfg.get("initial_layer_line_width_mm", "0.50" if nz_key == "0.4" else lw_main)), proc_diff)
+        elif is_02 or is_06 or is_08:
+            default_proc = {"0.2": "0.10mm Standard @BBL X1C 0.2 nozzle", "0.6": "0.24mm Standard @BBL X1C 0.6 nozzle", "0.8": "0.32mm Standard @BBL X1C 0.8 nozzle"}[nz_key]
+            proc_id = str(nz_cfg.get("process_settings_id", default_proc))
+            printer_id = f"Bambu Lab P1S {nz_key} nozzle"
+            set_bambu_cfg(cfg, "printer_settings_id", printer_id)
+            set_bambu_cfg(cfg, "printer_variant", nz_key)
+            set_bambu_cfg(cfg, "nozzle_diameter", nz_key)
+            set_bambu_cfg(cfg, "retraction_length", "0.4" if is_02 else ("1.4" if is_06 else "0.8"), mach_diff)
+            set_bambu_cfg(cfg, "max_layer_height", str(nz_cfg.get("max_layer_height_mm", "0.14" if is_02 else ("0.42" if is_06 else "0.56"))), mach_diff)
+            set_bambu_cfg(cfg, "min_layer_height", str(nz_cfg.get("min_layer_height_mm", "0.06" if is_02 else ("0.12" if is_06 else "0.16"))), mach_diff)
+            tmpl_path = P1S_START_GCODE_TEMPLATES.get(nz_key)
+            if tmpl_path and tmpl_path.exists():
+                s_gc = json.loads(tmpl_path.read_text(encoding="utf-8")).get("machine_start_gcode")
+                if s_gc:
+                    cfg["machine_start_gcode"] = str(s_gc)
+            cfg["inherits_group"] = [proc_id] + [m["fil_id"] for m in slot_metas] + [printer_id]
+            cfg["compatible_printers"] = [printer_id]
+            cfg["print_compatible_printers"] = [
+                f"Bambu Lab X1 Carbon {nz_key} nozzle",
+                f"Bambu Lab X1 {nz_key} nozzle",
+                printer_id,
+                f"Bambu Lab X1E {nz_key} nozzle",
+            ]
+            cfg["upward_compatible_machine"] = [
+                f"Bambu Lab P1P {nz_key} nozzle",
+                f"Bambu Lab X1 {nz_key} nozzle",
+                f"Bambu Lab X1 Carbon {nz_key} nozzle",
+                f"Bambu Lab X1E {nz_key} nozzle",
+            ]
+            default_lw = {"0.2": "0.22", "0.6": "0.62", "0.8": "0.82"}[nz_key]
+            lw_main = str(nz_cfg.get("line_width_mm", default_lw))
+            for lw_key in [
+                "line_width", "outer_wall_line_width", "inner_wall_line_width",
+                "initial_layer_line_width", "internal_solid_infill_line_width",
+                "sparse_infill_line_width", "top_surface_line_width", "support_line_width",
+                "skeleton_infill_line_width", "skin_infill_line_width",
+            ]:
+                set_bambu_cfg(cfg, lw_key, lw_main, proc_diff)
+            if "initial_layer_line_width_mm" in nz_cfg:
+                set_bambu_cfg(cfg, "initial_layer_line_width", str(nz_cfg["initial_layer_line_width_mm"]), proc_diff)
+            elif is_02:
+                set_bambu_cfg(cfg, "initial_layer_line_width", "0.25", proc_diff)
+            default_top_lw = {"0.2": "0.20", "0.6": "0.56", "0.8": "0.74"}[nz_key]
+            set_bambu_cfg(cfg, "top_surface_line_width", str(nz_cfg.get("top_surface_line_width_mm", default_top_lw)), proc_diff)
+            set_bambu_cfg(cfg, "top_shell_thickness", str(nz_cfg.get("top_shell_thickness_mm", "0.96" if not is_08 else "1.28")), proc_diff)
+        else:
+            lh_val = float(slicing_plan["layer_height"])
+            if not quality and "process_settings_id" in nz_cfg:
+                proc_id = str(nz_cfg["process_settings_id"])
+            elif abs(lh_val - 0.08) < 0.01:
+                proc_id = "0.08mm Extra Fine @BBL P1P"
+            elif abs(lh_val - 0.12) < 0.01:
+                proc_id = "0.12mm Fine @BBL P1P"
+            elif abs(lh_val - 0.16) < 0.01:
+                proc_id = "0.16mm Optimal @BBL P1P"
+            elif abs(lh_val - 0.24) < 0.01:
+                proc_id = "0.24mm Draft @BBL P1P"
+            else:
+                proc_id = "0.20mm Standard @BBL P1P"
 
-    # Optional Fast-Start / Low-Poop Start G-code, Quiet/Night Mode & Post-Print Chamber Venting
-    if fast_start:
-        cfg["machine_start_gcode"] = apply_fast_start_gcode(cfg.get("machine_start_gcode", ""))
-        mach_diff.add("machine_start_gcode")
-        print("[*] Fast-Start G-code enabled (skipped redundant mech sweep & trimmed flush purge)")
-    elif low_poop_start:
-        cfg["machine_start_gcode"] = apply_low_poop_start_gcode(cfg.get("machine_start_gcode", ""))
-        mach_diff.add("machine_start_gcode")
-        print("[*] Low-Poop Start G-code enabled (30mm startup purge instead of 100mm)")
+            set_bambu_cfg(cfg, "printer_settings_id", "Bambu Lab P1S 0.4 nozzle")
+            set_bambu_cfg(cfg, "printer_variant", "0.4")
+            set_bambu_cfg(cfg, "nozzle_diameter", "0.4")
+            cfg["inherits_group"] = [proc_id] + [m["fil_id"] for m in slot_metas] + ["Bambu Lab P1S 0.4 nozzle"]
+            cfg["compatible_printers"] = ["Bambu Lab P1S 0.4 nozzle"]
+            lw_04 = str(nz_cfg.get("line_width_mm", "0.42"))
+            for lw_key in [
+                "line_width", "outer_wall_line_width", "inner_wall_line_width",
+                "internal_solid_infill_line_width", "sparse_infill_line_width",
+                "top_surface_line_width", "support_line_width",
+                "skeleton_infill_line_width", "skin_infill_line_width",
+            ]:
+                set_bambu_cfg(cfg, lw_key, lw_04, proc_diff)
+            if "top_surface_line_width_mm" in nz_cfg:
+                set_bambu_cfg(cfg, "top_surface_line_width", str(nz_cfg["top_surface_line_width_mm"]), proc_diff)
+            set_bambu_cfg(cfg, "initial_layer_line_width", str(nz_cfg.get("initial_layer_line_width_mm", "0.50")), proc_diff)
 
-    if quiet_mode:
-        set_bambu_cfg(cfg, "travel_speed", "300", proc_diff)
-        set_bambu_cfg(cfg, "default_acceleration", "4500", proc_diff)
-        set_bambu_cfg(cfg, "outer_wall_acceleration", "2500", proc_diff)
-        set_bambu_cfg(cfg, "inner_wall_acceleration", "3500", proc_diff)
-        set_bambu_cfg(cfg, "travel_acceleration", "4500", proc_diff)
-        set_bambu_cfg(cfg, "top_surface_acceleration", "2000", proc_diff)
-        exh_list = cfg.get("during_print_exhaust_fan_speed", [])
-        if isinstance(exh_list, list) and exh_list:
-            capped = [str(min(int(float(x)), 30)) if str(x).replace(".", "", 1).isdigit() else "30" for x in exh_list]
-            cfg["during_print_exhaust_fan_speed"] = capped
-            fil_diff.add("during_print_exhaust_fan_speed")
-        st_gc = str(cfg.get("machine_start_gcode", ""))
-        st_gc = re.sub(r"^M300\b.*$", "; muted M300 (quiet mode)", st_gc, flags=re.MULTILINE)
-        if "; QUIET_MODE_APPLIED" not in st_gc:
-            st_gc = "; QUIET_MODE_APPLIED\n" + st_gc
-        cfg["machine_start_gcode"] = st_gc
-        mach_diff.add("machine_start_gcode")
-        print("[*] Quiet / Night Mode enabled (travel<=300mm/s, accel<=4500mm/s^2, exhaust<=30%)")
+        # First-layer speeds & initial_layer_flow_ratio (from nz_cfg OR speeds_cfg)
+        first_spd = nz_cfg.get("first_layer_speed", speeds_cfg.get("first_layer"))
+        first_inf_spd = nz_cfg.get("first_layer_infill_speed", speeds_cfg.get("first_layer_infill"))
+        if first_spd is not None:
+            set_bambu_cfg(cfg, "initial_layer_speed", str(first_spd), proc_diff)
+        elif is_petg:
+            set_bambu_cfg(cfg, "initial_layer_speed", "35", proc_diff)
+        if first_inf_spd is not None:
+            set_bambu_cfg(cfg, "initial_layer_infill_speed", str(first_inf_spd), proc_diff)
+        elif is_petg:
+            set_bambu_cfg(cfg, "initial_layer_infill_speed", "45", proc_diff)
+        if "initial_layer_flow_ratio" in nz_cfg:
+            set_bambu_cfg(cfg, "initial_layer_flow_ratio", str(nz_cfg["initial_layer_flow_ratio"]), proc_diff)
 
-    if vent_after_sec and int(vent_after_sec) > 0:
-        cfg["machine_end_gcode"] = apply_post_print_venting(cfg.get("machine_end_gcode", ""), int(vent_after_sec))
-        mach_diff.add("machine_end_gcode")
-        print(f"[*] Post-Print Chamber Venting enabled ({int(vent_after_sec)}s @ 70% exhaust)")
+        # Profile-driven process/machine keys: NEVER poison PLA profiles with PETG-only fallbacks!
+        if "top_surface_pattern" in nz_cfg or (is_petg and is_06):
+            set_bambu_cfg(cfg, "top_surface_pattern", str(nz_cfg.get("top_surface_pattern", "monotonic")), proc_diff)
+        if "infill_wall_overlap" in nz_cfg or (is_petg and is_06):
+            set_bambu_cfg(cfg, "infill_wall_overlap", str(nz_cfg.get("infill_wall_overlap", "25%")), proc_diff)
+        if "top_solid_infill_flow_ratio" in nz_cfg or (is_petg and is_06):
+            set_bambu_cfg(cfg, "top_solid_infill_flow_ratio", str(nz_cfg.get("top_solid_infill_flow_ratio", "0.99" if is_06 else "0.97")), proc_diff)
+        if "seam_gap" in nz_cfg or (is_petg and is_06):
+            set_bambu_cfg(cfg, "seam_gap", str(nz_cfg.get("seam_gap", "10%")), proc_diff)
 
-    init_lh_val = float(slicing_plan["initial_layer_height"])
-    lh_val_cfg = float(slicing_plan["layer_height"])
+        # Machine extruder keys go to mach_diff (NOT proc_diff!)
+        rbw = nz_cfg.get("retract_before_wipe", ext_cfg.get("retract_before_wipe"))
+        if rbw is None and is_petg and is_06:
+            rbw = "70%"
+        if rbw is not None:
+            set_bambu_cfg(cfg, "retract_before_wipe", str(rbw), mach_diff)
 
-    if pause_at_z:
-        base_lcg = str(cfg.get("layer_change_gcode", ""))
-        pause_blocks = []
-        for pz in pause_at_z:
-            k_layer = max(1, int(round((float(pz) - init_lh_val) / max(lh_val_cfg, 0.04))))
-            pause_blocks.append(f"{{if layer_num == {k_layer}}}\nM400 U1 ; Pause at Z={float(pz):.2f}mm\n{{endif}}")
-        set_bambu_cfg(cfg, "layer_change_gcode", base_lcg.rstrip() + "\n" + "\n".join(pause_blocks), proc_diff)
+        deretract = nz_cfg.get("deretraction_speed_mm_s", ext_cfg.get("deretraction_speed_mm_s"))
+        if deretract is not None:
+            set_bambu_cfg(cfg, "deretraction_speed", str(int(round(float(deretract)))), mach_diff)
 
-    custom_gcode_xml = build_custom_gcode_per_layer_xml(
-        pause_at_z=pause_at_z,
-        color_swaps=color_swaps,
-        init_layer_height=init_lh_val,
-        layer_height=lh_val_cfg,
-    )
+        wipe_d = nz_cfg.get("wipe_distance_mm", ext_cfg.get("wipe_distance_mm"))
+        if wipe_d is not None:
+            set_bambu_cfg(cfg, "wipe_distance", str(wipe_d), mach_diff)
 
-    if color_swaps and len(package_inputs) == 1 and not assemble_parts and primary_mesh is not None:
-        import trimesh as _tm
-        sorted_swaps = sorted([(float(z), int(slot)) for z, slot in color_swaps], key=lambda item: item[0])
-        z_min = float(primary_mesh.bounds[0][2])
-        z_max = float(primary_mesh.bounds[1][2])
-        cuts = []
-        prev_z = z_min - 0.1
-        prev_slot = 1
-        for z_c, next_slot in sorted_swaps:
-            if z_min + 0.04 < z_c < z_max - 0.04 and z_c > prev_z + 0.04:
-                cuts.append((prev_z, z_c, prev_slot))
-                prev_z = z_c
-                prev_slot = next_slot
-        cuts.append((prev_z, z_max + 0.1, prev_slot))
+        role_wipe = nz_cfg.get("role_base_wipe_speed", ext_cfg.get("role_base_wipe_speed"))
+        if role_wipe is not None:
+            set_bambu_cfg(cfg, "role_base_wipe_speed", str(int(bool(role_wipe))), proc_diff)
+        wipe_spd = nz_cfg.get("wipe_speed", ext_cfg.get("wipe_speed"))
+        if wipe_spd is not None:
+            set_bambu_cfg(cfg, "wipe_speed", str(wipe_spd), proc_diff)
+        detour = nz_cfg.get("max_travel_detour_distance", ext_cfg.get("max_travel_detour_distance"))
+        if detour is not None:
+            set_bambu_cfg(cfg, "max_travel_detour_distance", str(detour), proc_diff)
 
-        band_paths = []
-        band_extruders = []
-        for b_idx, (zlo, zhi, b_slot) in enumerate(cuts):
-            m_band = primary_mesh.copy()
-            if zlo > z_min:
-                m_band = _tm.intersections.slice_mesh_plane(m_band, plane_normal=[0, 0, 1], plane_origin=[0, 0, zlo], cap=True)
-            if m_band is not None and len(m_band.faces) > 0 and zhi < z_max:
-                m_band = _tm.intersections.slice_mesh_plane(m_band, plane_normal=[0, 0, -1], plane_origin=[0, 0, zhi], cap=True)
-            if m_band is not None and len(m_band.faces) > 0:
-                b_path = work_out_dir / f"{model_name}_band_{b_idx}_temp.stl"
-                m_band.export(str(b_path))
-                temp_files.append(b_path)
-                band_paths.append(str(b_path))
-                band_extruders.append(b_slot)
-        if len(band_paths) >= 2:
-            package_inputs = band_paths
-            assemble_parts = True
-            part_extruders = band_extruders
+        if "small_perimeter_threshold_mm" in nz_cfg or (is_petg and is_06):
+            sm_t = str(nz_cfg.get("small_perimeter_threshold_mm", "6.5"))
+            sm_s = str(nz_cfg.get("small_perimeter_speed", "40%"))
+            set_bambu_cfg(cfg, "small_perimeter_threshold", sm_t, proc_diff)
+            set_bambu_cfg(cfg, "small_perimeter_speed", sm_s, proc_diff)
+        if any(k in nz_cfg for k in ("overhang_2_4_speed", "overhang_3_4_speed", "overhang_4_4_speed")) or (is_petg and is_06):
+            set_bambu_cfg(cfg, "overhang_2_4_speed", str(nz_cfg.get("overhang_2_4_speed", "30")), proc_diff)
+            set_bambu_cfg(cfg, "overhang_3_4_speed", str(nz_cfg.get("overhang_3_4_speed", "15")), proc_diff)
+            set_bambu_cfg(cfg, "overhang_4_4_speed", str(nz_cfg.get("overhang_4_4_speed", "10")), proc_diff)
+
+        # Zero-Warning 3-Key Process Synchronization
+        set_bambu_cfg(cfg, "print_settings_id", proc_id)
+        set_bambu_cfg(cfg, "process_settings_id", proc_id)
+        set_bambu_cfg(cfg, "default_print_profile", proc_id)
+
+        effective_ams_eco = ams_eco and not dual_support_interface
+
+        # Expand 1..N filament slot arrays cleanly
+        _expand_filament_arrays(
+            cfg,
+            slot_metas,
+            fil_diff,
+            ams_eco=effective_ams_eco,
+            scarf_type=scarf_seam if scarf_seam != "off" else "none",
+            cooling_logic=cooling_logic,
+            ams_slot_numbers=requested_slots or None,
+            printer=printer_key,
+            dual_support_interface=dual_support_interface,
+        )
+
+        if effective_ams_eco:
+            set_bambu_cfg(cfg, "flush_into_infill", "1", proc_diff)
+            mach_diff.add("long_retractions_when_cut")
+            mach_diff.add("retraction_distances_when_cut")
+
+        zhop_mm = primary_meta["zhop_mm"]
+        raw_zhop_proc = str(nz_cfg.get("z_hop_type", ext_cfg.get("z_hop_type_06mm", "Slope Lift") if (is_06 and is_petg) else ext_cfg.get("process_z_hop_type", "Spiral Lift")))
+        zhop_proc_type = {
+            "Spiral": "Spiral Lift",
+            "Normal": "Normal Lift",
+            "Slope": "Slope Lift",
+            "Auto": "Auto Lift",
+        }.get(raw_zhop_proc, raw_zhop_proc)
+
+        # Geometry, Walls, Speeds, Infill, Bridges, Z-Hop & Brim
+        set_bambu_cfg(cfg, "xy_hole_compensation", str(ext_cfg.get("xy_hole_compensation_mm", 0)), proc_diff)
+        set_bambu_cfg(cfg, "xy_contour_compensation", str(ext_cfg.get("xy_contour_compensation_mm", 0)), proc_diff)
+        set_bambu_cfg(cfg, "layer_height", slicing_plan["layer_height"], proc_diff)
+        set_bambu_cfg(cfg, "initial_layer_print_height", slicing_plan["initial_layer_height"], proc_diff)
+        set_bambu_cfg(cfg, "wall_loops", slicing_plan["wall_loops"], proc_diff)
+        set_bambu_cfg(cfg, "bottom_shell_layers", str(nz_cfg.get("bottom_shell_layers", slicing_plan["bottom_shells"])), proc_diff)
+        set_bambu_cfg(cfg, "top_shell_layers", str(nz_cfg.get("top_shell_layers", slicing_plan["top_shells"])), proc_diff)
+        wall_gen = "classic" if brick_layers else str(nz_cfg.get("wall_generator", slicing_plan["wall_generator"]))
+        set_bambu_cfg(cfg, "wall_generator", wall_gen, proc_diff)
+        set_bambu_cfg(cfg, "precise_outer_wall", slicing_plan["precise_outer_wall"], proc_diff)
+        reduce_cross = nz_cfg.get("reduce_crossing_wall", slicing_plan["reduce_crossing_wall"])
+        set_bambu_cfg(cfg, "reduce_crossing_wall", str(int(bool(reduce_cross))), proc_diff)
+
+        if scarf_seam != "off":
+            bs_scarf = SCARF_SEAM_MAP.get(str(scarf_seam), "external")
+            set_bambu_cfg(cfg, "has_scarf_joint_seam", "1", proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_type", bs_scarf, proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_conditional", "1", proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_entire_loop", "0", proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_inner_walls", "1", proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_min_length", "10", proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_start_height", "10%", proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_steps", "10", proc_diff)
+            set_bambu_cfg(cfg, "seam_slope_gap", "0", proc_diff)
+            set_bambu_cfg(cfg, "apply_scarf_seam_on_circles", "1", proc_diff)
+            set_bambu_cfg(cfg, "override_filament_scarf_seam_setting", "1", proc_diff)
+
+        if ironing != "off":
+            bs_iron = IRONING_TYPE_MAP.get(str(ironing), "topmost")
+            set_bambu_cfg(cfg, "ironing_type", bs_iron, proc_diff)
+            set_bambu_cfg(cfg, "ironing_pattern", "rectilinear", proc_diff)
+            set_bambu_cfg(cfg, "ironing_speed", "30", proc_diff)
+            set_bambu_cfg(cfg, "ironing_spacing", "0.15", proc_diff)
+            set_bambu_cfg(cfg, "ironing_inset", "0.21", proc_diff)
+            set_bambu_cfg(cfg, "ironing_flow", "18%" if is_petg else "20%", proc_diff)
+
+        if fuzzy_skin != "none":
+            bs_fuzzy = FUZZY_SKIN_MAP.get(str(fuzzy_skin), "external")
+            bs_noise = str(fuzzy_noise or "classic")
+            if bs_noise not in VALID_FUZZY_NOISE:
+                raise ValueError(f"Invalid fuzzy_noise '{bs_noise}'. Valid: {VALID_FUZZY_NOISE}")
+            set_bambu_cfg(cfg, "fuzzy_skin", bs_fuzzy, proc_diff)
+            set_bambu_cfg(cfg, "fuzzy_skin_point_distance", str(fuzzy_dist), proc_diff)
+            set_bambu_cfg(cfg, "fuzzy_skin_thickness", str(fuzzy_thick), proc_diff)
+            set_bambu_cfg(cfg, "fuzzy_skin_noise_type", bs_noise, proc_diff)
+            set_bambu_cfg(cfg, "fuzzy_skin_scale", str(fuzzy_scale), proc_diff)
+            set_bambu_cfg(cfg, "fuzzy_skin_octaves", str(int(fuzzy_octaves)), proc_diff)
+            set_bambu_cfg(cfg, "fuzzy_skin_persistence", str(fuzzy_persistence), proc_diff)
+
+        if z_contouring:
+            # Native OrcaSlicer 2.5+ Z-Contouring (ZAA) setting
+            set_bambu_cfg(cfg, "z_contouring", "1", proc_diff)
+
+        # Bambu Studio 2.9+ Surface Quality & Structural Features
+        bs29_cfg = filament.get("bs29_features", {})
+        eff_seam_away = seam_away_overhangs if seam_away_overhangs is not None else bool(bs29_cfg.get("seam_placement_away_from_overhangs", True))
+        if eff_seam_away:
+            set_bambu_cfg(cfg, "seam_placement_away_from_overhangs", "1", proc_diff)
+
+        eff_cb = counterbore_bridging if counterbore_bridging is not None else str(bs29_cfg.get("counterbore_hole_bridging", "none"))
+        if eff_cb and eff_cb != "none":
+            set_bambu_cfg(cfg, "counterbore_hole_bridging", eff_cb, proc_diff)
+
+        eff_alt_wall = alternate_extra_wall if alternate_extra_wall is not None else bool(bs29_cfg.get("alternate_extra_wall", False))
+        if eff_alt_wall:
+            set_bambu_cfg(cfg, "alternate_extra_wall", "1", proc_diff)
+
+        eff_embed = embed_wall_infill if embed_wall_infill is not None else bool(bs29_cfg.get("embedding_wall_into_infill", False))
+        if eff_embed:
+            set_bambu_cfg(cfg, "embedding_wall_into_infill", "1", proc_diff)
+
+        eff_sup_iron = support_ironing if support_ironing is not None else bool(bs29_cfg.get("enable_support_ironing", False))
+        if eff_sup_iron and slicing_plan["enable_support"]:
+            set_bambu_cfg(cfg, "enable_support_ironing", "1", proc_diff)
+            set_bambu_cfg(cfg, "support_ironing_pattern", str(bs29_cfg.get("support_ironing_pattern", "zig-zag")), proc_diff)
+            set_bambu_cfg(cfg, "support_ironing_flow", str(bs29_cfg.get("support_ironing_flow", "10%")), proc_diff)
+            set_bambu_cfg(cfg, "support_ironing_spacing", str(bs29_cfg.get("support_ironing_spacing", "0.15")), proc_diff)
+            set_bambu_cfg(cfg, "support_ironing_speed", str(bs29_cfg.get("support_ironing_speed", "30")), proc_diff)
+            set_bambu_cfg(cfg, "support_ironing_inset", str(bs29_cfg.get("support_ironing_inset", "0")), proc_diff)
+
+        # Speeds: nz_cfg -> speeds_cfg -> slicing_plan fallback (wires elegoo_pla_matte etc.)
+        outer_spd = nz_cfg.get("outer_wall_speed", speeds_cfg.get("outer_wall_quality" if mode_key == "AESTHETIC_HQ" else "outer_wall_speed"))
+        set_bambu_cfg(cfg, "outer_wall_speed", str(outer_spd if outer_spd is not None else ("90" if (is_06 and is_petg) else slicing_plan["outer_wall_speed"])), proc_diff)
+        if "outer_wall_acceleration" in nz_cfg:
+            set_bambu_cfg(cfg, "outer_wall_acceleration", str(nz_cfg["outer_wall_acceleration"]), proc_diff)
+        inner_spd = nz_cfg.get("inner_wall_speed", speeds_cfg.get("inner_wall"))
+        set_bambu_cfg(cfg, "inner_wall_speed", str(inner_spd if inner_spd is not None else slicing_plan["inner_wall_speed"]), proc_diff)
+        sparse_spd = nz_cfg.get("sparse_infill_speed", speeds_cfg.get("sparse_infill"))
+        set_bambu_cfg(cfg, "sparse_infill_speed", str(sparse_spd if sparse_spd is not None else ("145" if is_06 else "240")), proc_diff)
+        solid_spd = nz_cfg.get("internal_solid_infill_speed", speeds_cfg.get("solid_infill"))
+        set_bambu_cfg(cfg, "internal_solid_infill_speed", str(solid_spd if solid_spd is not None else ("85" if is_06 else "220")), proc_diff)
+        top_spd = nz_cfg.get("top_surface_speed", speeds_cfg.get("top_surface"))
+        set_bambu_cfg(cfg, "top_surface_speed", str(top_spd if top_spd is not None else ("70" if is_06 else "120")), proc_diff)
+        bridge_spd = nz_cfg.get("bridge_speed", ext_cfg.get("bridge_speed_06mm" if is_06 else "bridge_speed_mm_s"))
+        set_bambu_cfg(cfg, "bridge_speed", str(bridge_spd if bridge_spd is not None else ("20" if is_06 else slicing_plan["bridge_speed"])), proc_diff)
+        bridge_flw = nz_cfg.get("bridge_flow", ext_cfg.get("bridge_flow_06mm" if is_06 else "bridge_flow"))
+        set_bambu_cfg(cfg, "bridge_flow", str(bridge_flw if bridge_flw is not None else ("0.92" if is_06 else slicing_plan["bridge_flow"])), proc_diff)
+
+        set_bambu_cfg(cfg, "sparse_infill_density", str(nz_cfg.get("sparse_infill_density", slicing_plan["infill_density"])), proc_diff)
+        set_bambu_cfg(cfg, "sparse_infill_pattern", str(nz_cfg.get("sparse_infill_pattern", slicing_plan["infill_pattern"])), proc_diff)
+        set_bambu_cfg(cfg, "seam_position", str(nz_cfg.get("seam_position", "back")), proc_diff)
+        set_bambu_cfg(cfg, "elefant_foot_compensation", slicing_plan["elefant_foot_compensation"], proc_diff)
+        # Machine Z-hop keys belong in mach_diff (NOT proc_diff)
+        set_bambu_cfg(cfg, "z_hop", zhop_mm, mach_diff)
+        set_bambu_cfg(cfg, "z_hop_types", zhop_proc_type, mach_diff)
+
+        # BS 2.9.2: write reduce_infill_retraction_mode ONLY to proc_diff (avoids ';;_mode' migration corruption!)
+        reduce_infill_val = str(ext_cfg.get("reduce_infill_retraction", 0))
+        cfg["reduce_infill_retraction"] = reduce_infill_val
+        if reduce_infill_val == "0":
+            set_bambu_cfg(cfg, "reduce_infill_retraction_mode", "Disabled", proc_diff)
+        set_bambu_cfg(cfg, "brim_type", slicing_plan["brim_type"], proc_diff)
+        set_bambu_cfg(cfg, "brim_width", slicing_plan["brim_width"], proc_diff)
+        set_bambu_cfg(cfg, "brim_object_gap", slicing_plan["brim_object_gap"], proc_diff)
+
+        # Smart Supports + Internal Cavity Protection + True 2-Slot Breakaway Interface
+        set_bambu_cfg(cfg, "enable_support", slicing_plan["enable_support"], proc_diff)
+        set_bambu_cfg(cfg, "support_on_build_plate_only", slicing_plan["support_on_build_plate_only"], proc_diff)
+        set_bambu_cfg(cfg, "support_type", slicing_plan["support_type"], proc_diff)
+        set_bambu_cfg(cfg, "support_style", slicing_plan["support_style"], proc_diff)
+        set_bambu_cfg(cfg, "tree_support_wall_count", slicing_plan["tree_support_wall_count"], proc_diff)
+        set_bambu_cfg(cfg, "tree_support_branch_angle", "45", proc_diff)
+        set_bambu_cfg(cfg, "support_threshold_angle", slicing_plan["support_angle"], proc_diff)
+        if dual_support_interface:
+            set_bambu_cfg(cfg, "support_filament", "0", proc_diff)
+            set_bambu_cfg(cfg, "support_interface_filament", "2", proc_diff)
+            set_bambu_cfg(cfg, "support_top_z_distance", "0", proc_diff)
+            set_bambu_cfg(cfg, "support_bottom_z_distance", "0", proc_diff)
+            set_bambu_cfg(cfg, "support_interface_bottom_layers", "2", proc_diff)
+            set_bambu_cfg(cfg, "support_interface_top_layers", "2", proc_diff)
+            set_bambu_cfg(cfg, "support_interface_spacing", "0", proc_diff)
             set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
-            print(f"[*] Color-swap Z-band assembly: {len(band_paths)} stacked bands -> extruders {band_extruders}")
+            set_bambu_cfg(cfg, "prime_tower_line_ironing", "1", proc_diff)
+            set_bambu_cfg(cfg, "prime_tower_side_scrape", "1", proc_diff)
+        else:
+            set_bambu_cfg(cfg, "support_top_z_distance", slicing_plan["support_top_z_distance"], proc_diff)
 
-    cfg["different_settings_to_system"] = (
-        [";".join(sorted(proc_diff))]
-        + [";".join(sorted(fil_diff))] * len(slot_metas)
-        + [";".join(sorted(mach_diff))]
-    )
+        if color_swaps and len(slot_metas) > 1:
+            set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
 
-    plater_label = f"N{nozzle_mm:.1f} h{slicing_plan['layer_height']} {slicing_plan['wall_loops']}W - {model_name}"
+        # Optional Fast-Start / Low-Poop Start G-code (P1S only; X2D uses native 2026 start template)
+        if not is_x2d:
+            if fast_start:
+                cfg["machine_start_gcode"] = apply_fast_start_gcode(cfg.get("machine_start_gcode", ""))
+                mach_diff.add("machine_start_gcode")
+                print("[*] Fast-Start G-code enabled (skipped redundant mech sweep & trimmed flush purge)")
+            elif low_poop_start and not dual_support_interface:
+                cfg["machine_start_gcode"] = apply_low_poop_start_gcode(cfg.get("machine_start_gcode", ""))
+                mach_diff.add("machine_start_gcode")
+                print("[*] Low-Poop Start G-code enabled (30mm startup purge instead of 100mm)")
 
-    # 5. Native Bambu Studio .3mf Packaging + Support-Aware 256x256 mm P1S Bed Arrangement
-    print("[*] Packaging & arranging onto 256x256 mm Bambu Lab P1S PEI plate...")
-    out_3mf.unlink(missing_ok=True)
-    stage1_3mf = work_out_dir / f"{model_name}_stage1_temp.3mf"
-    stage1_3mf.unlink(missing_ok=True)
+        if quiet_mode:
+            set_bambu_cfg(cfg, "travel_speed", "300", proc_diff)
+            set_bambu_cfg(cfg, "default_acceleration", "4500", proc_diff)
+            set_bambu_cfg(cfg, "outer_wall_acceleration", "2500", proc_diff)
+            set_bambu_cfg(cfg, "inner_wall_acceleration", "3500", proc_diff)
+            set_bambu_cfg(cfg, "travel_acceleration", "4500", proc_diff)
+            set_bambu_cfg(cfg, "top_surface_acceleration", "2000", proc_diff)
+            exh_list = cfg.get("during_print_exhaust_fan_speed", [])
+            if isinstance(exh_list, list) and exh_list:
+                capped = [str(min(int(float(x)), 30)) if str(x).replace(".", "", 1).isdigit() else "30" for x in exh_list]
+                cfg["during_print_exhaust_fan_speed"] = capped
+                fil_diff.add("during_print_exhaust_fan_speed")
+                # Also cap M106 P3 inside filament_start_gcode so quiet exhaust actually takes effect!
+                fsg_list = cfg.get("filament_start_gcode", [])
+                if isinstance(fsg_list, list):
+                    quiet_pwm = int(round(30 * 255 / 100.0))
+                    cfg["filament_start_gcode"] = [
+                        re.sub(
+                            r"M106\s+P3\s+S(\d+)",
+                            lambda m: f"M106 P3 S{min(int(m.group(1)), quiet_pwm)}",
+                            str(g),
+                        )
+                        for g in fsg_list
+                    ]
+                    fil_diff.add("filament_start_gcode")
+            st_gc = str(cfg.get("machine_start_gcode", ""))
+            st_gc = re.sub(r"^M300\b.*$", "; muted M300 (quiet mode)", st_gc, flags=re.MULTILINE)
+            if "; QUIET_MODE_APPLIED" not in st_gc:
+                st_gc = "; QUIET_MODE_APPLIED\n" + st_gc
+            cfg["machine_start_gcode"] = st_gc
+            mach_diff.add("machine_start_gcode")
+            print("[*] Quiet / Night Mode enabled (travel<=300mm/s, accel<=4500mm/s^2, exhaust<=30%)")
 
-    cmd_s1 = [str(BAMBU_STUDIO_PATH)]
-    if assemble_parts:
-        cmd_s1.append("--assemble")
-    cmd_s1.extend(["--arrange", "1", "--export-3mf", str(stage1_3mf)] + package_inputs)
-    try:
-        subprocess.run(cmd_s1, capture_output=True, text=True, timeout=90)
-    except subprocess.TimeoutExpired:
-        subprocess.run(["taskkill", "/F", "/IM", "bambu-studio.exe"], capture_output=True)
+        if vent_after_sec and int(vent_after_sec) > 0:
+            cfg["machine_end_gcode"] = apply_post_print_venting(cfg.get("machine_end_gcode", ""), int(vent_after_sec))
+            mach_diff.add("machine_end_gcode")
+            print(f"[*] Post-Print Chamber Venting enabled ({int(vent_after_sec)}s @ 70% exhaust)")
 
-    if stage1_3mf.exists() and base_p1s_cfg:
+        init_lh_val = float(slicing_plan["initial_layer_height"])
+        lh_val_cfg = float(slicing_plan["layer_height"])
+
+        # Single authoritative pause/swap mechanism via Metadata/custom_gcode_per_layer.xml (no double M400 U1!)
+        custom_gcode_xml = build_custom_gcode_per_layer_xml(
+            pause_at_z=pause_at_z,
+            color_swaps=color_swaps,
+            init_layer_height=init_lh_val,
+            layer_height=lh_val_cfg,
+        )
+
+        if color_swaps and len(package_inputs) == 1 and not assemble_parts and primary_mesh is not None:
+            import trimesh as _tm
+            sorted_swaps = sorted([(float(z), int(slot)) for z, slot in color_swaps], key=lambda item: item[0])
+            z_min = float(primary_mesh.bounds[0][2])
+            z_max = float(primary_mesh.bounds[1][2])
+            cuts = []
+            prev_z = z_min - 0.1
+            prev_slot = 1
+            for z_c, next_slot in sorted_swaps:
+                if z_min + 0.04 < z_c < z_max - 0.04 and z_c > prev_z + 0.04:
+                    cuts.append((prev_z, z_c, prev_slot))
+                    prev_z = z_c
+                    prev_slot = next_slot
+            cuts.append((prev_z, z_max + 0.1, prev_slot))
+
+            band_paths = []
+            band_extruders = []
+            for b_idx, (zlo, zhi, b_slot) in enumerate(cuts):
+                m_band = primary_mesh.copy()
+                if zlo > z_min:
+                    m_band = _tm.intersections.slice_mesh_plane(m_band, plane_normal=[0, 0, 1], plane_origin=[0, 0, zlo], cap=True)
+                if m_band is not None and len(m_band.faces) > 0 and zhi < z_max:
+                    m_band = _tm.intersections.slice_mesh_plane(m_band, plane_normal=[0, 0, -1], plane_origin=[0, 0, zhi], cap=True)
+                if m_band is not None and len(m_band.faces) > 0:
+                    b_path = work_out_dir / f"{model_name}_band_{b_idx}_{os.getpid()}_temp.stl"
+                    m_band.export(str(b_path))
+                    temp_files.append(b_path)
+                    band_paths.append(str(b_path))
+                    band_extruders.append(b_slot)
+            if len(band_paths) >= 2:
+                package_inputs = band_paths
+                assemble_parts = True
+                part_extruders = band_extruders
+                set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
+                print(f"[*] Color-swap Z-band assembly: {len(band_paths)} stacked bands -> extruders {band_extruders}")
+
+        cfg["different_settings_to_system"] = (
+            [";".join(sorted(proc_diff))]
+            + [";".join(sorted(fil_diff))] * len(slot_metas)
+            + [";".join(sorted(mach_diff))]
+        )
+
+        plater_label = f"N{nozzle_mm:.1f} h{slicing_plan['layer_height']} {slicing_plan['wall_loops']}W - {model_name}"
+
+        # 5. Native Slicer .3mf Packaging + Support-Aware 256x256 mm P1S Bed Arrangement
+        print(f"[*] Packaging & arranging onto 256x256 mm {printer_spec['display_name']} PEI plate ({slicer_exe.name})...")
+        out_3mf.unlink(missing_ok=True)
+        stage1_3mf.unlink(missing_ok=True)
+
+        cmd_s1 = [str(slicer_exe)]
+        if assemble_parts:
+            cmd_s1.append("--assemble")
+        cmd_s1.extend(["--arrange", "1", "--export-3mf", str(stage1_3mf)] + package_inputs)
+        rc1, _so1, se1, to1 = _run_slicer_cmd(cmd_s1, timeout=90)
+        if to1:
+            raise RuntimeError(f"Stage-1 packaging timed out after 90s ({slicer_exe.name})")
+        if rc1 != 0 or not stage1_3mf.exists():
+            raise RuntimeError(f"Stage-1 packaging failed (exit {rc1}): {se1.strip()[:300]}")
+
         rewrite_3mf_project_settings(
             stage1_3mf, stage1_3mf, cfg, plater_name=plater_label,
             object_extruders=object_extruders, part_extruders=part_extruders,
             custom_gcode_xml=custom_gcode_xml,
         )
-        cmd_s2 = [str(BAMBU_STUDIO_PATH), "--arrange", "1", "--export-3mf", str(out_3mf), str(stage1_3mf)]
-        try:
-            subprocess.run(cmd_s2, capture_output=True, text=True, timeout=90)
-        except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/F", "/IM", "bambu-studio.exe"], capture_output=True)
-        if not out_3mf.exists():
-            stage1_3mf.rename(out_3mf)
-        else:
-            stage1_3mf.unlink(missing_ok=True)
-    elif stage1_3mf.exists():
-        stage1_3mf.rename(out_3mf)
-    else:
-        import trimesh
-        m = trimesh.load(package_inputs[0], force="mesh")
-        m.export(str(out_3mf), file_type="3mf")
+        cmd_s2 = [str(slicer_exe), "--arrange", "1", "--export-3mf", str(out_3mf), str(stage1_3mf)]
+        rc2, _so2, se2, to2 = _run_slicer_cmd(cmd_s2, timeout=90)
+        if to2:
+            raise RuntimeError(f"Stage-2 arrangement timed out after 90s ({slicer_exe.name})")
+        if rc2 != 0 or not out_3mf.exists():
+            print(f"    [!] Stage-2 rearrange exited {rc2}; keeping Stage-1 .3mf ({se2.strip()[:120]})")
+            os.replace(stage1_3mf, out_3mf)
 
-    rewrite_3mf_project_settings(
-        out_3mf, out_3mf, cfg, plater_name=plater_label,
-        object_extruders=object_extruders, part_extruders=part_extruders,
-        custom_gcode_xml=custom_gcode_xml,
-    )
-
-    for tf in temp_files:
-        tf.unlink(missing_ok=True)
+        rewrite_3mf_project_settings(
+            out_3mf, out_3mf, cfg, plater_name=plater_label,
+            object_extruders=object_extruders, part_extruders=part_extruders,
+            custom_gcode_xml=custom_gcode_xml,
+        )
+    finally:
+        stage1_3mf.unlink(missing_ok=True)
+        for tf in temp_files:
+            tf.unlink(missing_ok=True)
 
     # 6. Real Post-Slice G-Code Verification + Deep G-Code Audit
     slice_verification = {"verified": False}
     if verify_slice:
-        print("[*] Running headless Bambu Studio CLI slice verification (--slice 0)...")
-        slice_verification = verify_slice_with_bambu_cli(out_3mf, is_petg=is_petg)
+        print(f"[*] Running headless {slicer_exe.name} CLI slice verification (--slice 0)...")
+        slice_verification = verify_slice_with_bambu_cli(
+            out_3mf, is_petg=is_petg, slicer_exe=slicer_exe, printer=printer_key
+        )
         if slice_verification.get("verified"):
             weight_g = slice_verification["exact_weight_g"]
             est_mins = slice_verification["exact_time_min"]
-            warn_str = f" | WARNING: {slice_verification['warning_message']}" if slice_verification.get("warning_message") else ""
             ga = slice_verification.get("gcode_audit") or {}
             m900_str = f" | M900={ga.get('m900_pa_values')}" if ga.get("m900_pa_values") else ""
             swaps_str = f" | Swaps={ga.get('filament_swaps')}" if ga.get("filament_swaps") else ""
@@ -1438,34 +1922,39 @@ def build_bambu_project(
                 f"[+] CLI Slice Verified OK: {weight_g} g | {est_mins} min | "
                 f"Layer={slice_verification['sliced_layer_height']} mm | "
                 f"Walls={slice_verification['sliced_wall_loops']} | "
-                f"Infill={slice_verification['sliced_infill_pct']}%{m900_str}{swaps_str}{warn_str}"
+                f"Infill={slice_verification['sliced_infill_pct']}%{m900_str}{swaps_str}"
             )
             for gw in ga.get("warnings", []):
                 print(f"    [!] G-Code Warning: {gw}")
+        else:
+            print(f"[X] CLI Slice verification FAILED: {slice_verification.get('reason')}")
+            ga = slice_verification.get("gcode_audit") or {}
             for ge in ga.get("issues", []):
                 print(f"    [X] G-Code Issue: {ge}")
-        else:
-            print(f"[!] CLI Slice note: {slice_verification.get('reason')} (using geometric estimate)")
 
     if not slice_verification.get("verified"):
-        vol_cm3 = primary_mesh.volume / 1000.0 if primary_mesh.is_watertight else 30.0
+        vol_cm3 = sum(
+            (m.volume / 1000.0 if m.is_watertight else 30.0) for m in oriented_meshes if m is not None
+        ) or 30.0
         density = float(primary_meta["density_str"])
         weight_g = round(vol_cm3 * density * (0.35 + (slicing_plan["wall_loops"] * 0.05)), 1)
         est_mins = round((vol_cm3 * 1000.0 * 0.4 / float(primary_meta["vol_speed"])) / 60.0 + 8.0, 1)
 
     # 7. Render 6-View Studio & Cavity QA Sheet
-    qa_res = render_multiview(str(out_3mf), str(renders_dir))
+    qa_res = render_multiview(str(out_3mf), str(renders_dir), printer=printer_key)
 
-    print(f"\n[+] PRODUCTION-READY BAMBU P1S PROJECT:")
-    print(f"    • Output .3mf:    {out_3mf}")
-    print(f"    • Filament:       {filament['name']} (Bed {primary_meta['bed_temp']}°C / Nozzle {primary_meta['nozzle_other']}°C / Flow {primary_meta['flow_ratio']} / M900 K={primary_meta['pa_k']})")
-    print(f"    • Process:        {proc_id} ({slicing_plan['wall_loops']} walls, {slicing_plan['infill_density']} {slicing_plan['infill_pattern']})")
-    print(f"    • Supports/Brim:  Supports={'ON' if slicing_plan['enable_support'] else 'OFF'} (BuildPlateOnly={slicing_plan['support_on_build_plate_only']}) | Brim={slicing_plan['brim_type']}")
-    print(f"    • Verified Usage: {weight_g} g | {est_mins} min ({'CLI G-code exact' if slice_verification.get('verified') else 'estimated'})")
-    print(f"    • 6-View QA Card: {qa_res['sheet_path']}\n")
+    print(f"\n[+] PRODUCTION-READY {printer_spec['display_name'].upper()} PROJECT:")
+    print(f"    - Output .3mf:    {out_3mf}")
+    print(f"    - Printer:        {printer_spec['display_name']} ({'Dual-Nozzle' if is_x2d else 'Single-Nozzle'})")
+    print(f"    - Filament:       {filament['name']} (Bed {primary_meta['bed_temp']}C / Nozzle {primary_meta['nozzle_other']}C / Flow {primary_meta['flow_ratio']} / PA K={primary_meta['pa_k']})")
+    print(f"    - Process:        {proc_id} ({slicing_plan['wall_loops']} walls, {slicing_plan['infill_density']} {slicing_plan['infill_pattern']})")
+    print(f"    - Supports/Brim:  Supports={'ON' if slicing_plan['enable_support'] else 'OFF'} (BuildPlateOnly={slicing_plan['support_on_build_plate_only']}) | Brim={slicing_plan['brim_type']}")
+    print(f"    - Verified Usage: {weight_g} g | {est_mins} min ({'CLI G-code exact' if slice_verification.get('verified') else 'FAILED/estimated'})")
+    print(f"    - 6-View QA Card: {qa_res['sheet_path']}\n")
 
     return {
         "project_3mf": str(out_3mf),
+        "printer": printer_key,
         "qa_sheet": qa_res["sheet_path"],
         "dfm_report": primary_dfm,
         "slice_verification": slice_verification,
@@ -1474,7 +1963,7 @@ def build_bambu_project(
         "nozzle_mm": nozzle_mm,
         "weight_g": weight_g,
         "time_min": est_mins,
-        "orient_info": orient_info
+        "orient_info": orient_info,
     }
 
 
@@ -1504,14 +1993,14 @@ def main():
     parser.add_argument("--allow-plugged", action="store_true", help="Bypass plugged-cavity DFM blocker")
     parser.add_argument("--pause-at-z", nargs="+", type=float, default=None, help="Inject M400 U1 pauses at target Z height(s) in mm")
     parser.add_argument("--color-swap", nargs="+", default=None, help="Height-triggered AMS filament swaps as Z:SLOT (e.g. 1.2:2 2.4:3)")
-    parser.add_argument("--scarf-seam", choices=["off", "contour", "contour_and_hole"], default="off", help="Enable Bambu Scarf Joint seam")
-    parser.add_argument("--ironing", choices=["off", "top", "topmost", "all"], default="off", help="Enable calibrated top-surface ironing")
-    parser.add_argument("--fuzzy-skin", choices=["none", "outer", "all"], default="none", help="Enable fuzzy skin texture")
+    parser.add_argument("--scarf-seam", choices=["off", "external", "all", "contour", "contour_and_hole"], default="off", help="Enable Bambu Scarf Joint seam")
+    parser.add_argument("--ironing", choices=["off", "top", "topmost", "solid", "all"], default="off", help="Enable calibrated top-surface ironing")
+    parser.add_argument("--fuzzy-skin", choices=["none", "external", "outer", "all", "allwalls"], default="none", help="Enable fuzzy skin texture")
     parser.add_argument("--fuzzy-dist", type=float, default=0.8, help="Fuzzy skin point distance (mm)")
     parser.add_argument("--fuzzy-thick", type=float, default=0.3, help="Fuzzy skin displacement thickness (mm)")
     parser.add_argument(
         "--fuzzy-noise",
-        choices=["classic", "perlin", "billow", "ridgedmulti", "voronoi", "ripple"],
+        choices=list(VALID_FUZZY_NOISE),
         default="classic",
         help="Bambu Studio 2.9 procedural fuzzy skin noise algorithm",
     )
@@ -1534,7 +2023,7 @@ def main():
     )
     parser.add_argument("--alternate-extra-wall", dest="alternate_extra_wall", action="store_true", default=None, help="Add alternating extra perimeter wall to lock walls into infill")
     parser.add_argument("--embed-wall-infill", dest="embed_wall_infill", action="store_true", default=None, help="Embed inner wall into sparse infill for stronger shell bonding")
-    parser.add_argument("--no-seam-away-overhangs", dest="seam_away_overhangs", action="store_false", default=True, help="Allow Z-seams on overhang segments (default keeps seams away from overhangs)")
+    parser.add_argument("--no-seam-away-overhangs", dest="seam_away_overhangs", action="store_false", default=None, help="Allow Z-seams on overhang segments (default follows profile / keeps away)")
     parser.add_argument("--ams-eco", dest="ams_eco", action="store_true", default=True, help="Enable long retraction when cut (14mm), flush_into_infill, and 0.65 flush multiplier (default: on)")
     parser.add_argument("--no-ams-eco", dest="ams_eco", action="store_false", help="Disable AMS eco-flush / use stock 1.0 flush multiplier")
     parser.add_argument("--brick-layers", action="store_true", help="Prepare classic walls + disabled arc fitting for BrickLayers G-code post-processing")
@@ -1543,6 +2032,10 @@ def main():
     parser.add_argument("--no-low-poop", dest="low_poop_start", action="store_false", default=True, help="Keep stock 100mm startup poop purge")
     parser.add_argument("--quiet", action="store_true", help="Enable Night/Quiet mode (reduced travel/accelerations & exhaust fan <= 30%%)")
     parser.add_argument("--vent-after", type=int, default=0, help="Post-print chamber exhaust venting duration in seconds (e.g. 180)")
+    parser.add_argument("--slicer", choices=["bambu", "orca"], default="bambu", help="Slicer CLI engine ('bambu' = Bambu Studio 2.9.2, 'orca' = OrcaSlicer 2.5+)")
+    parser.add_argument("--z-contouring", action="store_true", help="Enable native OrcaSlicer 2.5+ Z-Contouring (ZAA) for smooth shallow slopes")
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target Bambu Lab printer ('p1s' or 'x2d', default from DEFAULT_PRINTER in .env)")
+    parser.add_argument("--chamber-temp", type=int, default=None, help="Active chamber heater target °C on Bambu Lab X2D (0-65 °C; ignored on P1S)")
     args = parser.parse_args()
 
     parsed_swaps = None
@@ -1554,7 +2047,7 @@ def main():
                 raise ValueError(f"Invalid --color-swap format '{item}' (expected Z:SLOT, e.g. 1.2:2)")
             parsed_swaps.append((float(parts[0]), int(parts[1])))
 
-    build_bambu_project(
+    res = build_bambu_project(
         input_files=args.models,
         output_filename=args.out,
         material_name=args.material,
@@ -1596,7 +2089,13 @@ def main():
         alternate_extra_wall=args.alternate_extra_wall,
         seam_away_overhangs=args.seam_away_overhangs,
         embed_wall_infill=args.embed_wall_infill,
+        slicer=args.slicer,
+        z_contouring=args.z_contouring,
+        printer=args.printer,
+        chamber_temp=args.chamber_temp,
     )
+    if not args.skip_slice_verify and not res["slice_verification"].get("verified", False):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

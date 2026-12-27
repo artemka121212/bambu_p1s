@@ -1,20 +1,36 @@
 """
-Cylinder Projector Module (Mathematical Topology-Preserving 3D Extrusion)
---------------------------------------------------------------------------
-Transforms 2D analytic vector polygons into 100% watertight 3D cylindrical shells.
-Key guarantees:
-1. Pure planar quad side walls (zero staircases/microfacets).
-2. Direct homeomorphism: topological sphere Euler = 2, zero open boundary edges.
-3. Automated coordinate snapping via shapely.set_precision(0.001).
+Cylinder Projector Module (Circumferentially Subdivided Topology-Preserving Extrusion)
+--------------------------------------------------------------------------------------
+Transforms 2D analytic vector polygons into smooth, watertight 3D cylindrical shells:
+1. Subdivides long horizontal edges via shapely.segmentize BEFORE extrusion so wide
+   bands follow the true cylindrical radius (never chording through the cylinder bore!).
+2. Safely unpacks MultiPolygon / GeometryCollection splits from shapely.set_precision.
+3. Enforces CCW winding and outward face normals for guaranteed watertight output.
 """
 
-import numpy as np
-import trimesh
-import shapely
-from shapely.geometry import Polygon, MultiPolygon
-from shapely.geometry.polygon import orient
+from __future__ import annotations
+
 from pathlib import Path
 from typing import List, Union
+
+import numpy as np
+import shapely
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
+from shapely.geometry.polygon import orient
+import trimesh
+
+
+def _unpack_polygons(geom) -> list[Polygon]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom]
+    if isinstance(geom, (MultiPolygon, GeometryCollection)):
+        out: list[Polygon] = []
+        for g in geom.geoms:
+            out.extend(_unpack_polygons(g))
+        return out
+    return []
 
 
 def project_polygons_to_cylinder(
@@ -24,66 +40,65 @@ def project_polygons_to_cylinder(
     z_center: float,
     period_circumference: float = None,
     output_stl: Union[str, Path] = None,
-    precision: float = 0.001
+    precision: float = 0.001,
+    max_arc_deg: float = 3.0,
 ) -> trimesh.Trimesh:
     """
-    Directly extrudes 2D planar polygons and bends them into cylindrical space.
-    
-    :param geometries: List of Shapely Polygons or MultiPolygons (flat coordinates: x in [0, C], y centered around 0).
-    :param r_inner: Inner cylinder radius (base surface).
-    :param height: Protrusion height along radial axis (+R).
-    :param z_center: Z elevation of y=0 on the cylinder.
-    :param period_circumference: Target circumference (default: 2 * pi * (r_inner + height/2)).
+    Subdivides and extrudes 2D planar polygons, then maps them smoothly onto a cylinder.
+
+    :param geometries: List of Shapely Polygons or MultiPolygons (flat X in [0, C], Y around 0).
+    :param r_inner: Inner cylinder radius (mm).
+    :param height: Radial protrusion height (+R, mm).
+    :param z_center: Z elevation of Y=0 on the cylinder (mm).
+    :param period_circumference: Target circumference (default: 2 * pi * (r_inner + height / 2)).
     :param output_stl: Optional filepath to export STL.
-    :param precision: Coordinate snapping tolerance to eliminate float rounding slivers.
+    :param precision: Coordinate snapping tolerance (mm).
+    :param max_arc_deg: Max angular step per chord segment (degrees) to prevent secant chording.
     :return: Combined watertight trimesh.Trimesh object.
     """
-    flat_polys = []
+    flat_polys: list[Polygon] = []
     for g in geometries:
-        if isinstance(g, MultiPolygon):
-            flat_polys.extend(list(g.geoms))
-        elif isinstance(g, Polygon):
-            flat_polys.append(g)
+        flat_polys.extend(_unpack_polygons(g))
 
     if period_circumference is None:
         period_circumference = 2.0 * np.pi * (r_inner + height / 2.0)
 
     cylinder_radius_mid = period_circumference / (2.0 * np.pi)
+    max_seg_len = max(0.25, cylinder_radius_mid * np.radians(max(0.5, float(max_arc_deg))))
 
-    bent_meshes = []
+    bent_meshes: list[trimesh.Trimesh] = []
     for p in flat_polys:
-        # Snap micro-precision artifacts
         p_prec = shapely.set_precision(p, precision)
-        if p_prec.is_empty or p_prec.area < 1e-4:
-            continue
+        for sub_p in _unpack_polygons(p_prec):
+            if sub_p.area < 1e-4:
+                continue
+            # Segmentize BEFORE extrusion so wide polygons curve smoothly along the cylinder!
+            p_sub = shapely.segmentize(sub_p, max_segment_length=max_seg_len)
+            p_clean = orient(p_sub, sign=1.0)
 
-        # Force CCW exterior winding for outward extrusion
-        p_clean = orient(p_prec, sign=1.0)
-        
-        # Extrude along Z: flat height from 0 to 'height'
-        m = trimesh.creation.extrude_polygon(p_clean, height=height)
-        
-        # Cylindrical transformation:
-        # X -> theta, Y -> Z elevation, Z -> Radius
-        r = r_inner + m.vertices[:, 2]
-        theta = m.vertices[:, 0] / cylinder_radius_mid
-        
-        new_v = np.zeros_like(m.vertices)
-        new_v[:, 0] = r * np.cos(theta)
-        new_v[:, 1] = r * np.sin(theta)
-        new_v[:, 2] = z_center + m.vertices[:, 1]
-        
-        m.vertices = new_v
-        bent_meshes.append(m)
+            m = trimesh.creation.extrude_polygon(p_clean, height=height)
+
+            r = r_inner + m.vertices[:, 2]
+            theta = m.vertices[:, 0] / cylinder_radius_mid
+
+            new_v = np.zeros_like(m.vertices)
+            new_v[:, 0] = r * np.cos(theta)
+            new_v[:, 1] = r * np.sin(theta)
+            new_v[:, 2] = z_center + m.vertices[:, 1]
+
+            m.vertices = new_v
+            if m.is_watertight and m.volume < 0:
+                m.invert()
+            m.fix_normals()
+            bent_meshes.append(m)
 
     if not bent_meshes:
         raise ValueError("No valid meshes could be generated from provided geometries.")
 
-    combined = trimesh.util.concatenate(bent_meshes)
-    
-    # Validation
+    combined = bent_meshes[0] if len(bent_meshes) == 1 else trimesh.util.concatenate(bent_meshes)
+
     watertight_count = sum(1 for m in bent_meshes if m.is_watertight)
-    print(f"[*] Cylinder Projector: Generated {len(bent_meshes)} shells ({watertight_count}/{len(bent_meshes)} watertight).")
+    print(f"[*] Cylinder Projector: Generated {len(bent_meshes)} shell(s) ({watertight_count}/{len(bent_meshes)} watertight).")
     print(f"    Vertices: {len(combined.vertices)}, Faces: {len(combined.faces)}, Bounds: {combined.bounds.tolist()}")
 
     if output_stl:

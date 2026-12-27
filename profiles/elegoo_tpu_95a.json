@@ -1,0 +1,95 @@
+{
+  "name": "ELEGOO / DeepLee TPU 95A (External / X2D Direct-Drive Only — NO AMS)",
+  "preset_id": "elegoo_tpu_95a",
+  "aliases": [
+    "tpu_95a",
+    "tpu",
+    "deeplee_tpu",
+    "elegoo_rapid_tpu"
+  ],
+  "material": "TPU",
+  "vendor": "ELEGOO / DeepLee",
+  "compatible_brands": ["ELEGOO", "DeepLee"],
+  "ams_compatible": false,
+  "drying_recommended": {
+    "temp_c": 55,
+    "hours": 6,
+    "cooling_temp_c": 40
+  },
+  "color_hex": "#111111",
+  "density_g_cm3": 1.21,
+  "printer": "Bambu Lab P1S (rear external spool) / X2D (Direct Drive main nozzle — NEVER AMS)",
+  "build_plate": "Textured PEI Plate",
+  "temperatures": {
+    "nozzle_first_layer": 230,
+    "nozzle_other_layers": 230,
+    "nozzle_range": [220, 245],
+    "bed_textured_pei": 45,
+    "bed_initial_layer": 45,
+    "chamber_temp_x2d": 0,
+    "part_removal_max_bed_temp_c": 40
+  },
+  "volumetric_limits": {
+    "max_volumetric_speed_quality_mm3_s": 3.0,
+    "max_volumetric_speed_standard_mm3_s": 3.6,
+    "max_volumetric_speed_x2d_mm3_s": 5.0
+  },
+  "extrusion": {
+    "flow_ratio": 0.98,
+    "pressure_advance_k": 0.0,
+    "inject_m900_start_gcode": false,
+    "retraction_length_mm": 0.4,
+    "retraction_speed_mm_s": 25.0,
+    "z_hop_mm": 0.2,
+    "z_hop_type": "Normal Lift",
+    "process_z_hop_type": "Normal Lift",
+    "wipe": 1,
+    "wipe_distance_mm": 1.0,
+    "retract_when_changing_layer": 0,
+    "reduce_infill_retraction": 1,
+    "bridge_flow": 1.0,
+    "bridge_speed_mm_s": 20
+  },
+  "cooling": {
+    "part_fan_min": 60,
+    "part_fan_max": 100,
+    "fan_off_first_layers": 1,
+    "full_fan_speed_layer": 3,
+    "overhang_fan_speed": 100,
+    "overhang_fan_threshold": "10%",
+    "auxiliary_fan_speed": 0,
+    "exhaust_fan_speed": 50,
+    "slow_down_layer_time_s": 6,
+    "slow_down_min_speed": 15
+  },
+  "nozzles": {
+    "0.4": {
+      "nozzle_mm": 0.4,
+      "nozzle_material": "hardened_steel",
+      "nozzle_first_layer": 230,
+      "nozzle_other_layers": 230,
+      "bed_temp": 45,
+      "flow_ratio": 0.98,
+      "max_volumetric_speed_mm3_s": 3.6,
+      "max_volumetric_speed_x2d_mm3_s": 5.0,
+      "layer_height_mm": 0.20,
+      "initial_layer_height_mm": 0.20,
+      "line_width_mm": 0.42,
+      "initial_layer_line_width_mm": 0.48,
+      "elefant_foot_compensation_mm": 0.05,
+      "retraction_length_mm": 0.4,
+      "retraction_speed_mm_s": 25,
+      "z_hop_mm": 0.2,
+      "z_hop_type": "Normal Lift",
+      "fan_min_speed": 60,
+      "fan_max_speed": 100,
+      "auxiliary_fan_speed": 0,
+      "exhaust_fan_speed": 50,
+      "outer_wall_speed": 35,
+      "inner_wall_speed": 45,
+      "sparse_infill_speed": 45,
+      "top_surface_speed": 35
+    }
+  },
+  "notes": "CRITICAL: NEVER load flexible TPU 95A into an enclosed AMS! Feed from the external rear spool directly into the Direct Drive extruder (on X2D, put TPU on Direct Drive Nozzle 1 and rigid PLA/PETG on Bowden Nozzle 2 for dual-material shock-mounted parts). Dry thoroughly at 55C for 6h to prevent foamy stringing."
+}

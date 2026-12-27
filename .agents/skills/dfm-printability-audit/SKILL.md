@@ -29,4 +29,4 @@ python scripts\dfm_validator.py "models\panel.stl" --nozzle 0.6 --json
    - **`0.4 mm` nozzle**: `< 0.40 mm` **CRITICAL BLOCK**, `< 0.84 mm` **WARNING** (aim for `>= 1.26 mm` = 3 perimeters).
    - **`0.6 mm` nozzle**: `< 0.60 mm` **CRITICAL BLOCK**, `< 1.24 mm` **WARNING** (aim for `>= 1.86 mm` = 3 perimeters).
 5. **P1S Build Plate & `18 × 28 mm` Cutter Exclusion Zone**:
-   - Verifies `256 x 256 x 256 mm` envelope, `Z = 0` grounding, front-left `18 × 28 mm` filament cutter exclusion zone clearance, and slenderness ratio (`H / W > 2.8` -> `5 mm` outer brim).
+   - Verifies `256 x 256 x 250 mm` usable printable envelope (`256 mm` nominal P1S frame), `Z = 0` grounding, front-left `18 × 28 mm` filament cutter exclusion zone clearance, and slenderness ratio (`H / W > 2.8` -> `5 mm` outer brim).

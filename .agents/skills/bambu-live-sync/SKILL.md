@@ -11,7 +11,7 @@ description: >-
 Interacts with the local Bambu Lab P1S via [bambu_p1s_client.py](..\..\..\scripts\bambu_p1s_client.py).
 
 ## Security & Credentials Configuration
-Connection parameters (`BAMBU_IP`, `BAMBU_SERIAL`, `BAMBU_ACCESS_CODE`) are loaded automatically from `.env` (git-ignored; see [.env.example](..\..\..\.env.example)). Never hardcode printer credentials in scripts or markdown files.
+Connection parameters (`BAMBU_IP`, `BAMBU_SERIAL`, `BAMBU_ACCESS_CODE` for P1S; `BAMBU_X2D_IP`, `BAMBU_X2D_SERIAL`, `BAMBU_X2D_ACCESS_CODE` for X2D; `DEFAULT_PRINTER=p1s`) are loaded automatically from `.env` (git-ignored; see [.env.example](..\..\..\.env.example)). Never hardcode printer credentials in scripts or markdown files. Pass `--printer x2d` to target X2D (dual-nozzle telemetry, RTSPS camera, `120 °C` bed / `65 °C` active chamber `preheat --chamber-temp 65`, and separate `profiles/spools_x2d.json` ledger with `bowden` slot support).
 
 ## Hardware-First Protocol
 
@@ -24,10 +24,10 @@ Connection parameters (`BAMBU_IP`, `BAMBU_SERIAL`, `BAMBU_ACCESS_CODE`) are load
    ```powershell
    python scripts\bambu_p1s_client.py status
    ```
-   AMS humidity scale: **`5 = Grade A` (Dry)** .. **`3 = Grade C` (`RH <= 20%`)** .. **`2 = Grade D` (Wet)**, **`1 = Grade E` (Very Wet)**. Warn when `ams_humidity <= 2` while PETG is loaded (`65°C`, `4–6 h`).
+   AMS humidity scale: **`5 = Grade A` (Dry)** .. **`3 = Grade C` (`RH <= 20%`)** .. **`2 = Grade D` (Wet)**, **`1 = Grade E` (Very Wet)**. Warn when `ams_humidity <= 2` while PETG is loaded (`65°C`, `6–8 h`; never dry `> 50°C` while PLA is loaded in the same AMS unit).
 3. **Preflight Chamber Camera Check & SD Card Listing (Implicit FTPS 990)**:
    ```powershell
-   python scripts\bambu_p1s_client.py camera --out "output\renders\p1s_bed_check.jpg"
+   python scripts\bambu_p1s_client.py camera --out "work\cam_checks\p1s_bed_check.jpg"
    python scripts\bambu_p1s_client.py ls
    ```
    Inspect the camera snapshot via `read_file` to verify the Textured PEI build plate is completely clear before remote printing.
@@ -43,12 +43,13 @@ Connection parameters (`BAMBU_IP`, `BAMBU_SERIAL`, `BAMBU_ACCESS_CODE`) are load
    # Watch print progress, HMS alerts, M400 pauses, local offline spaghetti guard, auto spool-ledger deduction & PEI <40°C alert:
    python scripts\bambu_p1s_client.py watch --file "output\part.gcode.3mf" --ams-mapping 0 --snapshot-first-layer --spaghetti-watch
    # Standalone offline camera frame check (OpenCV or optional SPAGHETTI_ONNX_MODEL):
-   python scripts\bambu_p1s_client.py check-frame --file "output\renders\p1s_bed_check.jpg"
-   # Local Spool Ledger for non-RFID spools + multi-plate budget + print history + OpenTag3D NFC JSON:
+   python scripts\bambu_p1s_client.py check-frame --file "work\cam_checks\p1s_bed_check.jpg"
+   # Local Spool Ledger for non-RFID spools + multi-plate budget + print history + OpenTag3D NFC JSON + optional Spoolman sync:
    python scripts\spool_ledger.py set --slot 2 --profile petg_rapid_bs29 --weight 1000 --status loaded
    python scripts\spool_ledger.py list
    python scripts\spool_ledger.py history
    python scripts\spool_ledger.py export-opentag3d --slot 2
    python scripts\spool_ledger.py check-budget --slot 2 --files plate1.gcode.3mf plate2.gcode.3mf
+   python scripts\spool_ledger.py sync-spoolman
    ```
-   *(Note: Print dispatch, pause/resume, and AMS drying are operated via Bambu Handy in cloud mode; MQTT write commands require LAN-Only + Developer Mode.)*
+   *(Note: Print dispatch, pause/resume, upload, speed changes, and AMS drying require explicit `--confirm-user-approved` confirmation and LAN-Only + Developer Mode; in cloud mode, operate print dispatch via Bambu Handy.)*

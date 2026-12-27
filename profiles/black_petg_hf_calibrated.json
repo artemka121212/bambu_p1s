@@ -13,27 +13,46 @@
   "effective_part_density_g_cm3": 0.885,
   "printer": "Bambu Lab P1S (0.4mm & 0.6mm nozzles)",
   "build_plate": "Textured PEI Plate",
-  "system_profiles": {
+  "drying_recommended": {
+    "temp_c": 65,
+    "hours": 6,
+    "cooling_temp_c": 45
+  },
+  "nozzles": {
     "0.4": {
+      "nozzle_mm": 0.4,
       "printer_settings_id": "Bambu Lab P1S 0.4 nozzle",
       "filament_settings_id": "Bambu PETG HF @BBL P1S 0.4 nozzle",
-      "filament_ids": "GFG02",
+      "filament_id_code": "GFG02",
+      "process_settings_id": "0.20mm Standard @BBL X1C",
       "process_016": "0.16mm Optimal @BBL X1C",
       "process_020": "0.20mm Standard @BBL X1C",
       "line_width_mm": 0.42,
       "initial_layer_line_width_mm": 0.50,
       "initial_layer_height_mm": 0.20,
-      "elefant_foot_compensation_mm": 0.08
+      "elefant_foot_compensation_mm": 0.08,
+      "pressure_advance_k": 0.035,
+      "retraction_length_mm": 0.8,
+      "retraction_speed_mm_s": 35.0,
+      "z_hop_mm": 0.4,
+      "z_hop_type": "Spiral Lift"
     },
     "0.6": {
+      "nozzle_mm": 0.6,
       "printer_settings_id": "Bambu Lab P1S 0.6 nozzle",
       "filament_settings_id": "Generic PETG HF @BBL P1S 0.6 nozzle",
-      "filament_ids": "GFSG96",
+      "filament_id_code": "GFSG96",
+      "process_settings_id": "0.24mm Standard @BBL X1C 0.6 nozzle",
       "process_024": "0.24mm Standard @BBL X1C 0.6 nozzle",
       "line_width_mm": 0.62,
       "initial_layer_line_width_mm": 0.62,
       "initial_layer_height_mm": 0.30,
-      "elefant_foot_compensation_mm": 0.15
+      "elefant_foot_compensation_mm": 0.15,
+      "pressure_advance_k": 0.024,
+      "retraction_length_mm": 0.6,
+      "retraction_speed_mm_s": 35.0,
+      "z_hop_mm": 0.3,
+      "z_hop_type": "Slope Lift"
     }
   },
   "temperatures": {
@@ -56,12 +75,12 @@
     "pressure_advance_k_04mm": 0.035,
     "pressure_advance_k_06mm": 0.024,
     "inject_m900_start_gcode": true,
-    "retraction_length_mm": 0.95,
-    "retraction_speed_mm_s": 40.0,
+    "retraction_length_mm": 0.8,
+    "retraction_speed_mm_s": 35.0,
     "retraction_length_06mm": 0.6,
     "retraction_speed_06mm": 35.0,
-    "z_hop_mm": 0.3,
-    "z_hop_06mm": 0.25,
+    "z_hop_mm": 0.4,
+    "z_hop_06mm": 0.3,
     "z_hop_type": "Spiral Lift",
     "z_hop_type_06mm": "Slope Lift",
     "process_z_hop_type": "Spiral Lift",
@@ -122,7 +141,7 @@
     "warn_at_or_below_index": 2,
     "max_safe_rh_pct": 20,
     "drying_temp_c": 65,
-    "drying_hours": [4, 6]
+    "drying_hours": [6, 8]
   },
   "notes": "Empirically calibrated Black PETG-HF profile for Bambu Lab P1S (0.4mm & 0.6mm nozzles). Prints cleanly at 240°C all layers with 75°C Textured PEI bed, Flow=0.96, MVS=22 mm³/s, Part Fan 25-45% (100% on >=10% overhangs), Aux Fan=0% OFF, Spiral Lift 0.4mm, and explicit M900 K0.035 (0.4mm) / M900 K0.024 (0.6mm) in filament_start_gcode to override uncalibrated AMS tray defaults (k=0.02 when cali_idx=-1). Cool PEI plate below 40°C before detaching large flat panels."
 }

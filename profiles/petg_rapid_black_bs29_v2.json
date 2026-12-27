@@ -31,7 +31,8 @@
   "volumetric_limits": {
     "max_volumetric_speed_quality_mm3_s": 16.0,
     "max_volumetric_speed_standard_mm3_s": 20.0,
-    "max_volumetric_speed_high_speed_mm3_s": 22.0
+    "max_volumetric_speed_high_speed_mm3_s": 22.0,
+    "max_volumetric_speed_x2d_mm3_s": 26.0
   },
   "extrusion": {
     "flow_ratio": 0.96,
@@ -213,6 +214,7 @@
       "bed_temp": 75,
       "flow_ratio": 0.96,
       "max_volumetric_speed_mm3_s": 20.0,
+      "max_volumetric_speed_x2d_mm3_s": 26.0,
       "pressure_advance_k": 0.036,
       "layer_height_mm": 0.20,
       "initial_layer_height_mm": 0.20,
@@ -270,6 +272,7 @@
       "bed_temp": 75,
       "flow_ratio": 0.945,
       "max_volumetric_speed_mm3_s": 18.0,
+      "max_volumetric_speed_x2d_mm3_s": 30.0,
       "pressure_advance_k": 0.025,
       "layer_height_mm": 0.24,
       "initial_layer_height_mm": 0.30,
@@ -331,6 +334,7 @@
       "bed_temp": 75,
       "flow_ratio": 0.96,
       "max_volumetric_speed_mm3_s": 22.0,
+      "max_volumetric_speed_x2d_mm3_s": 36.0,
       "pressure_advance_k": 0.018,
       "layer_height_mm": 0.32,
       "initial_layer_height_mm": 0.40,

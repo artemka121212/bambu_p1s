@@ -2,10 +2,14 @@
 .env
 .env.local
 profiles/spools.json
+profiles/spools_*.json
 profiles/print_history.json
 .agents/plugins/
 scripts/session_snapshot_3d.py
 .pytest_cache/
+.ruff_cache/
+.venv/
+venv/
 
 # Python Cache
 __pycache__/

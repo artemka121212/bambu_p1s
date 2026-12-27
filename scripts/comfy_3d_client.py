@@ -1,7 +1,7 @@
 """
 ComfyUI 3D Multi-Engine Client (Trellis 2 + Hunyuan3D-2.1 + GeometryPack + Reliefs + Flux/Qwen Concepts)
 ---------------------------------------------------------------------------------------------------------
-Coordinates local AI 3D generation & mesh prep on CUDA GPUs (16 GB+ VRAM recommended):
+Coordinates local or remote AI 3D generation & mesh prep on CUDA GPUs (16 GB+ VRAM recommended):
 1. Microsoft TRELLIS 2 ('trellis', 'trellis_mv'): 1024_cascade default (low_vram=False,
    attn_backend='auto' -> SageAttention) + multi-view blending + CAD-to-Sculpture
    refinement ('refine_cad_mesh' via Trellis2EncodeMesh + Trellis2RefineMesh).
@@ -9,7 +9,7 @@ Coordinates local AI 3D generation & mesh prep on CUDA GPUs (16 GB+ VRAM recomme
 3. ComfyUI-GeometryPack Mesh Polishing ('polish_mesh_geometrypack'): PyMeshFix hole-fill,
    CGAL self-intersection hull cleanup, Two-Step dihedral sharpening ('crisp') or CGAL
    Alpha Wrap ('alpha_wrap'), Quadric Edge Collapse decimation, plus non-destructive
-   Blender planar bed-cut ('blender_mesh_tools.planar_bed_cut') with automatic voxel fallback.
+   planar bed-cut ('blender_mesh_tools.planar_bed_cut') with automatic voxel fallback.
 4. P1S Relief & Seamless Texture Heightmaps: Depth-Anything-V2-Large ('extract_depth_map',
    with optional 4x-UltraSharpV2 pre-upscale), Ubisoft Chord Poisson normal-to-height
    ('extract_texture_heightmap'), and Universal-Seamless-Tiles + Chord tileable reliefs
@@ -21,7 +21,9 @@ Coordinates local AI 3D generation & mesh prep on CUDA GPUs (16 GB+ VRAM recomme
 
 import argparse
 import json
+import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,25 +44,36 @@ except ImportError:
 
 from dfm_validator import run_dfm_audit
 
-COMFYUI_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188")
+COMFYUI_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").strip().rstrip("/")
 ROOT_DIR = Path(__file__).resolve().parent.parent
-SKILL_WORKFLOWS_DIR = ROOT_DIR / ".agents" / "skills" / "ai-3d-generation" / "resources" / "workflows"
-LEGACY_WORKFLOWS_DIR = ROOT_DIR / "workflows"
-WORKFLOWS_DIR = SKILL_WORKFLOWS_DIR if SKILL_WORKFLOWS_DIR.exists() else LEGACY_WORKFLOWS_DIR
 
 COMFY_APP_DIR = Path(os.environ.get("COMFYUI_DIR", str(ROOT_DIR / "ComfyUI")))
 COMFY_SHARED_DIR = Path(os.environ.get("COMFYUI_SHARED_DIR", str(COMFY_APP_DIR)))
 COMFY_PYTHON_EXE = Path(os.environ.get("COMFYUI_PYTHON", sys.executable))
 
-COMFY_INPUT_DIRS = [
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _unique_paths(paths: list[Path]) -> list[Path]:
+    seen = set()
+    out = []
+    for p in paths:
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+COMFY_INPUT_DIRS = _unique_paths([
     COMFY_SHARED_DIR / "input",
     COMFY_APP_DIR / "input",
-]
-COMFY_OUTPUT_DIRS = [
+])
+# Never include ROOT_DIR / "output" — prevents hijacking unrelated studio deliverables.
+COMFY_OUTPUT_DIRS = _unique_paths([
     COMFY_SHARED_DIR / "output",
     COMFY_APP_DIR / "output",
-    ROOT_DIR / "output",
-]
+])
 SHARED_MODELS_DIR = COMFY_SHARED_DIR / "models"
 SHARED_DIFFUSION_DIR = SHARED_MODELS_DIR / "diffusion_models"
 CUI_NODES_DIR = COMFY_APP_DIR / "custom_nodes"
@@ -80,6 +93,17 @@ SEAMLESS_RELIEF_SUFFIX = (
 )
 
 
+def sanitize_model_name(name: str) -> str:
+    """Validates model/project name to prevent path traversal or invalid filenames."""
+    clean = str(name or "").strip()
+    if not _SAFE_NAME_RE.match(clean):
+        raise ValueError(
+            f"Invalid model_name '{name}'. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$ "
+            "(no spaces, slashes, or '..')."
+        )
+    return clean
+
+
 def is_comfyui_alive() -> bool:
     try:
         req = urllib.request.Request(f"{COMFYUI_URL}/system_stats")
@@ -87,6 +111,30 @@ def is_comfyui_alive() -> bool:
             return resp.status == 200
     except Exception:
         return False
+
+
+def get_node_schema(node_class: str, timeout_s: float = 3.0) -> dict | None:
+    """Queries live ComfyUI /object_info/<node_class> schema; returns None if offline or absent."""
+    try:
+        req = urllib.request.Request(f"{COMFYUI_URL}/object_info/{node_class}")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and node_class in data:
+                return data[node_class]
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_node_class(candidates: tuple[str, ...]) -> tuple[str, dict | None]:
+    """Picks the first candidate node class present on the live ComfyUI server (falls back to first candidate)."""
+    for cls in candidates:
+        schema = get_node_schema(cls)
+        if schema is not None:
+            return cls, schema
+    return candidates[0], None
 
 
 def ensure_comfyui_running(timeout_s: int = 90, auto_start: bool = True) -> dict:
@@ -179,8 +227,45 @@ def free_comfyui_vram() -> bool:
         return False
 
 
+def interrupt_comfyui() -> bool:
+    """Sends POST /interrupt to cancel an active ComfyUI GPU job on timeout/abort."""
+    req = urllib.request.Request(f"{COMFYUI_URL}/interrupt", data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _upload_image_http(src: Path) -> str:
+    """Uploads an image to ComfyUI via POST /upload/image (multipart/form-data) for remote hosts."""
+    boundary = f"----StudioBoundary{uuid.uuid4().hex}"
+    ctype = mimetypes.guess_type(str(src))[0] or "application/octet-stream"
+    file_bytes = src.read_bytes()
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="image"; filename="{src.name}"\r\n'
+        f"Content-Type: {ctype}\r\n\r\n"
+    ).encode("utf-8") + file_bytes + (
+        f"\r\n--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'
+        f"--{boundary}--\r\n"
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{COMFYUI_URL}/upload/image",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+        name = res.get("name") or src.name
+        sub = res.get("subfolder")
+        return f"{sub}/{name}" if sub else name
+
+
 def _stage_input_image(image_path: str) -> str:
-    """Ensures image_path exists inside ComfyUI's LoadImage input directory."""
+    """Ensures image_path exists inside ComfyUI's LoadImage input directory (or uploads via HTTP)."""
     src = Path(image_path).resolve()
     if not src.exists():
         raise FileNotFoundError(f"Input image not found: {src}")
@@ -190,7 +275,7 @@ def _stage_input_image(image_path: str) -> str:
             if dst.resolve() != src:
                 shutil.copy2(src, dst)
             return src.name
-    return src.name
+    return _upload_image_http(src)
 
 
 def _stage_input_mesh(mesh_path: str) -> str:
@@ -206,7 +291,10 @@ def _stage_input_mesh(mesh_path: str) -> str:
             if dst.resolve() != src:
                 shutil.copy2(src, dst)
             return f"3d/{src.name}"
-    return src.name
+    raise FileNotFoundError(
+        f"No local ComfyUI input directory found among {[str(d) for d in COMFY_INPUT_DIRS]} "
+        f"to stage mesh '{src.name}'."
+    )
 
 
 def submit_workflow(workflow_api: dict, client_id: str = None):
@@ -219,12 +307,12 @@ def submit_workflow(workflow_api: dict, client_id: str = None):
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             return res.get("prompt_id"), client_id
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8")
-        raise RuntimeError(f"ComfyUI HTTP {e.code}: {err_body}")
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"ComfyUI HTTP {e.code}: {err_body}") from e
 
 
 def wait_for_prompt(prompt_id: str, timeout_s: int = 900, poll_interval_s: float = 2.0) -> dict:
@@ -242,21 +330,34 @@ def wait_for_prompt(prompt_id: str, timeout_s: int = 900, poll_interval_s: float
                         return item
                     if status.get("status_str") == "error":
                         raise RuntimeError(f"Workflow execution failed: {status.get('messages')}")
-        except urllib.error.URLError:
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, OSError, json.JSONDecodeError):
             pass
         time.sleep(poll_interval_s)
-    raise TimeoutError(f"Workflow {prompt_id} timed out after {timeout_s}s")
+
+    interrupt_comfyui()
+    raise TimeoutError(f"Workflow {prompt_id} timed out after {timeout_s}s (interrupt sent)")
+
+
+def _download_comfy_image(filename: str, subfolder: str = "", img_type: str = "output") -> bytes:
+    from urllib.parse import urlencode
+    qs = urlencode({"filename": filename, "subfolder": subfolder, "type": img_type})
+    req = urllib.request.Request(f"{COMFYUI_URL}/view?{qs}")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read()
 
 
 def _extract_saved_image(history_item: dict, output_png: str = None) -> str:
-    """Locates the first saved PNG from ComfyUI prompt history and optionally copies it."""
+    """Locates the first saved PNG from ComfyUI prompt history (local dir or /view fallback)."""
     saved_img = None
+    remote_meta = None
     for out_node in history_item.get("outputs", {}).values():
         for im in out_node.get("images", []):
             fname = im.get("filename")
             sub = im.get("subfolder", "")
+            img_type = im.get("type", "output")
             if not fname:
                 continue
+            remote_meta = (fname, sub, img_type)
             for od in COMFY_OUTPUT_DIRS:
                 cand = (od / sub / fname) if sub else (od / fname)
                 if cand.exists():
@@ -266,6 +367,14 @@ def _extract_saved_image(history_item: dict, output_png: str = None) -> str:
                 break
         if saved_img:
             break
+
+    if saved_img is None and remote_meta is not None:
+        fname, sub, img_type = remote_meta
+        raw = _download_comfy_image(fname, sub, img_type)
+        dst = Path(output_png).resolve() if output_png else (ROOT_DIR / "work" / fname)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(raw)
+        return str(dst)
 
     if not saved_img:
         raise FileNotFoundError("Could not locate generated image in ComfyUI output directories.")
@@ -279,6 +388,34 @@ def _extract_saved_image(history_item: dict, output_png: str = None) -> str:
     return str(saved_img)
 
 
+def _trellis_mesh_post_node(trimesh_ref: list, target_face_count: int = 200000) -> dict:
+    """Resolves current Trellis 2 postprocess node class (Trellis2ProcessMesh vs Trellis2ShapeToMesh)."""
+    cls, schema = _resolve_node_class(("Trellis2ShapeToMesh", "Trellis2ProcessMesh"))
+    if cls == "Trellis2ProcessMesh":
+        # Adapt inputs from live schema if available
+        req_keys = set((schema or {}).get("input", {}).get("required", {}).keys())
+        opt_keys = set((schema or {}).get("input", {}).get("optional", {}).keys())
+        all_keys = req_keys | opt_keys
+        in_key = "mesh" if "mesh" in all_keys else "trimesh"
+        inputs = {in_key: trimesh_ref}
+        if "target_face_count" in all_keys:
+            inputs["target_face_count"] = target_face_count
+        if "fill_holes" in all_keys:
+            inputs["fill_holes"] = True
+        if "fill_holes_perimeter" in all_keys:
+            inputs["fill_holes_perimeter"] = 0.03
+        return {"class_type": cls, "inputs": inputs}
+    return {
+        "class_type": "Trellis2ShapeToMesh",
+        "inputs": {
+            "trimesh": trimesh_ref,
+            "target_face_count": target_face_count,
+            "fill_holes": True,
+            "fill_holes_perimeter": 0.03,
+        },
+    }
+
+
 def build_trellis_workflow(
     image_filename: str,
     output_name: str,
@@ -286,6 +423,7 @@ def build_trellis_workflow(
     low_vram: bool = False,
 ) -> dict:
     """Valid ComfyUI /prompt API workflow for TRELLIS.2 (1024_cascade default on 16 GB+ VRAM GPUs)."""
+    output_name = sanitize_model_name(output_name)
     return {
         "1": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
         "2": {"class_type": "Trellis2RemoveBackground", "inputs": {"image": ["1", 0], "low_vram": low_vram}},
@@ -317,15 +455,7 @@ def build_trellis_workflow(
                 "max_tokens": 49152,
             },
         },
-        "6": {
-            "class_type": "Trellis2ShapeToMesh",
-            "inputs": {
-                "trimesh": ["5", 0],
-                "target_face_count": 200000,
-                "fill_holes": True,
-                "fill_holes_perimeter": 0.03,
-            },
-        },
+        "6": _trellis_mesh_post_node(["5", 0], target_face_count=200000),
         "7": {
             "class_type": "GeomPackSaveMesh",
             "inputs": {"trimesh": ["6", 0], "file_path": f"{output_name}_raw.stl", "format": "stl"},
@@ -345,6 +475,7 @@ def build_trellis_multiview_workflow(
     low_vram: bool = False,
 ) -> dict:
     """API-format TRELLIS.2 Multi-View Shape workflow (up to 6 views)."""
+    output_name = sanitize_model_name(output_name)
     wf = {
         "1": {
             "class_type": "LoadTrellis2Models",
@@ -387,15 +518,7 @@ def build_trellis_multiview_workflow(
         mv_inputs[f"{tag}_mask"] = [rm_id, 1]
 
     wf["2"] = {"class_type": "Trellis2MultiViewImageToShape", "inputs": mv_inputs}
-    wf["3"] = {
-        "class_type": "Trellis2ShapeToMesh",
-        "inputs": {
-            "trimesh": ["2", 0],
-            "target_face_count": 200000,
-            "fill_holes": True,
-            "fill_holes_perimeter": 0.03,
-        },
-    }
+    wf["3"] = _trellis_mesh_post_node(["2", 0], target_face_count=200000)
     wf["4"] = {
         "class_type": "GeomPackSaveMesh",
         "inputs": {"trimesh": ["3", 0], "file_path": f"{output_name}_raw.stl", "format": "stl"},
@@ -412,6 +535,7 @@ def build_trellis_refine_workflow(
     low_vram: bool = False,
 ) -> dict:
     """CAD-to-Sculpture workflow: encodes a base mesh and refines organic details via TRELLIS.2."""
+    output_name = sanitize_model_name(output_name)
     return {
         "1": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
         "2": {"class_type": "Trellis2RemoveBackground", "inputs": {"image": ["1", 0], "low_vram": low_vram}},
@@ -450,19 +574,33 @@ def build_trellis_refine_workflow(
                 "max_tokens": 49152,
             },
         },
-        "8": {
-            "class_type": "Trellis2ShapeToMesh",
-            "inputs": {
-                "trimesh": ["7", 0],
-                "target_face_count": 200000,
-                "fill_holes": True,
-                "fill_holes_perimeter": 0.03,
-            },
-        },
+        "8": _trellis_mesh_post_node(["7", 0], target_face_count=200000),
         "9": {
             "class_type": "GeomPackSaveMesh",
             "inputs": {"trimesh": ["8", 0], "file_path": f"{output_name}_raw.stl", "format": "stl"},
         },
+    }
+
+
+def _geompack_fill_holes_node(mesh_ref: list) -> dict:
+    """Resolves GeometryPack hole-fill node (GeomPackFillHoles_PyMeshFix or GeomPackFillHoles)."""
+    cls, schema = _resolve_node_class(("GeomPackFillHoles_PyMeshFix", "GeomPackFillHoles"))
+    if cls == "GeomPackFillHoles":
+        req_keys = set((schema or {}).get("input", {}).get("required", {}).keys())
+        opt_keys = set((schema or {}).get("input", {}).get("optional", {}).keys())
+        all_keys = req_keys | opt_keys
+        in_key = "trimesh" if "trimesh" in all_keys else "mesh"
+        inputs = {in_key: mesh_ref}
+        if "method" in all_keys:
+            inputs["method"] = "pymeshfix"
+        if "max_edges" in all_keys:
+            inputs["max_edges"] = 0
+        if "refine" in all_keys:
+            inputs["refine"] = "true"
+        return {"class_type": cls, "inputs": inputs}
+    return {
+        "class_type": "GeomPackFillHoles_PyMeshFix",
+        "inputs": {"mesh": mesh_ref, "max_edges": 0, "refine": "true"},
     }
 
 
@@ -483,13 +621,11 @@ def build_geometrypack_polish_workflow(
                Two-Step dihedral sharpening -> Quadric Edge Collapse decimation.
     - 'alpha_wrap': CGAL watertight Alpha Wrap -> Quadric Edge Collapse decimation.
     """
+    output_name = sanitize_model_name(output_name)
     if mode == "crisp":
         return {
             "1": {"class_type": "GeomPackLoadMesh", "inputs": {"file_path": mesh_rel_path}},
-            "2": {
-                "class_type": "GeomPackFillHoles_PyMeshFix",
-                "inputs": {"mesh": ["1", 0], "max_edges": 0, "refine": "true"},
-            },
+            "2": _geompack_fill_holes_node(["1", 0]),
             "3": {
                 "class_type": "GeomPackRemeshSelfIntersections",
                 "inputs": {
@@ -558,6 +694,20 @@ def build_geometrypack_polish_workflow(
     raise ValueError(f"Unknown GeometryPack polish mode: {mode}. Choose 'crisp' or 'alpha_wrap'.")
 
 
+def _resolve_hunyuan_v20_model_name() -> str:
+    """Resolves the exact model string advertised by Hy3DModelLoader (avoids slash mismatches)."""
+    schema = get_node_schema("Hy3DModelLoader")
+    if schema:
+        model_spec = (schema.get("input", {}).get("required", {}) or {}).get("model")
+        if isinstance(model_spec, list) and model_spec and isinstance(model_spec[0], list):
+            for cand in model_spec[0]:
+                if "hunyuan3d-dit-v2" in str(cand).lower():
+                    return str(cand)
+    if (SHARED_DIFFUSION_DIR / "hy3dgen" / "hunyuan3d-dit-v2-0-fp16.safetensors").exists():
+        return str(Path("hy3dgen") / "hunyuan3d-dit-v2-0-fp16.safetensors")
+    return "hunyuan3d-dit-v2-0-fp16.safetensors"
+
+
 def build_hunyuan21_workflow(
     image_filename: str,
     output_name: str,
@@ -568,6 +718,7 @@ def build_hunyuan21_workflow(
     Valid ComfyUI /prompt API workflow for Hunyuan3D-2.1 (geometry-only for fast 3D printing).
     Falls back to Hunyuan3D-2.0 DiT if hunyuan_3d_v2.1.safetensors is not on disk.
     """
+    output_name = sanitize_model_name(output_name)
     has_v21 = (SHARED_DIFFUSION_DIR / "hunyuan_3d_v2.1.safetensors").exists()
     if has_v21:
         return {
@@ -604,12 +755,13 @@ def build_hunyuan21_workflow(
             },
         }
 
+    v20_model = _resolve_hunyuan_v20_model_name()
     return {
         "1": {"class_type": "LoadImage", "inputs": {"image": image_filename}},
         "2": {
             "class_type": "Hy3DModelLoader",
             "inputs": {
-                "model": r"hy3dgen\hunyuan3d-dit-v2-0-fp16.safetensors",
+                "model": v20_model,
                 "attention_mode": "sageattn",
                 "cublas_ops": False,
             },
@@ -673,12 +825,14 @@ def build_hunyuan_multiview_workflow(
     octree_resolution: int = 384,
 ) -> dict:
     """API-format Hunyuan3D multi-view reconstruction workflow."""
+    output_name = sanitize_model_name(output_name)
+    v20_model = _resolve_hunyuan_v20_model_name()
     wf = {
         "1": {"class_type": "LoadImage", "inputs": {"image": front_img}},
         "2": {
             "class_type": "Hy3DModelLoader",
             "inputs": {
-                "model": "hunyuan3d-dit-v2-0-fp16.safetensors",
+                "model": v20_model,
                 "attention_mode": "sageattn",
                 "cublas_ops": False,
             },
@@ -964,6 +1118,26 @@ def build_print_concept_workflow(
     if chosen == "qwen_text":
         use_steps = 20 if steps is None else steps
         unet_name, vae_name = _select_qwen_image_assets()
+        qwen_inputs = {
+            "clip": ["2", 0],
+            "prompt": full_prompt,
+            "negative_prompt": "blurry, low contrast, thin fragile floating pieces, watermark",
+            "vae": ["3", 0],
+        }
+        schema = get_node_schema("TextEncodeQwenImage21")
+        all_keys = set((schema or {}).get("input", {}).get("required", {}).keys()) | set(
+            (schema or {}).get("input", {}).get("optional", {}).keys()
+        )
+        if "width" in all_keys and "height" in all_keys:
+            qwen_inputs["width"] = int(width)
+            qwen_inputs["height"] = int(height)
+        else:
+            qwen_inputs["resolution"] = int(max(width, height))
+            if width != height:
+                print(
+                    f"[!] TextEncodeQwenImage21 uses scalar 'resolution'; using {max(width, height)} "
+                    f"(requested {width}x{height})."
+                )
         return {
             "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
             "2": {
@@ -971,16 +1145,7 @@ def build_print_concept_workflow(
                 "inputs": {"clip_name": "qwen3vl_8b_int8_convrot.safetensors", "type": "qwen_image"},
             },
             "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
-            "4": {
-                "class_type": "TextEncodeQwenImage21",
-                "inputs": {
-                    "clip": ["2", 0],
-                    "prompt": full_prompt,
-                    "negative_prompt": "blurry, low contrast, thin fragile floating pieces, watermark",
-                    "vae": ["3", 0],
-                    "resolution": width,
-                },
-            },
+            "4": {"class_type": "TextEncodeQwenImage21", "inputs": qwen_inputs},
             "5": {
                 "class_type": "KSampler",
                 "inputs": {
@@ -1056,6 +1221,8 @@ def generate_print_concept_image(
     steps: int = None,
     backend: str = "auto",
     append_print_suffix: bool = True,
+    width: int = 1024,
+    height: int = 1024,
 ) -> str:
     """Generates an FDM-friendly 2D concept image for the 2D Visual Gate."""
     ensure_comfyui_running()
@@ -1063,6 +1230,8 @@ def generate_print_concept_image(
     wf = build_print_concept_workflow(
         prompt,
         output_prefix=prefix,
+        width=width,
+        height=height,
         steps=steps,
         backend=backend,
         append_print_suffix=append_print_suffix,
@@ -1125,14 +1294,24 @@ def generate_seamless_relief_heightmap(
     return _extract_saved_image(item, output_png=output_png)
 
 
-def _locate_generated_mesh(history_item: dict, model_name: str) -> Path:
-    """Locates the exported mesh from ComfyUI history outputs or COMFY_OUTPUT_DIRS."""
+def _locate_generated_mesh(history_item: dict, model_name: str, started_after: float = 0.0) -> Path:
+    """
+    Locates the exported mesh strictly from ComfyUI history outputs or model_name-scoped
+    files inside COMFY_OUTPUT_DIRS (never falls back to unrelated newest STL files).
+    """
     for out_node in history_item.get("outputs", {}).values():
-        for key in ("text", "file_path", "glb_path"):
+        for key in ("text", "file_path", "glb_path", "mesh", "meshes"):
             vals = out_node.get(key)
             if isinstance(vals, list):
                 for v in vals:
-                    p = Path(str(v))
+                    if isinstance(v, dict):
+                        fname = v.get("filename") or v.get("file_path") or ""
+                        sub = v.get("subfolder", "")
+                        if not fname:
+                            continue
+                        p = Path(sub) / fname if sub else Path(fname)
+                    else:
+                        p = Path(str(v))
                     if p.is_absolute() and p.exists():
                         return p
                     for od in COMFY_OUTPUT_DIRS:
@@ -1143,23 +1322,23 @@ def _locate_generated_mesh(history_item: dict, model_name: str) -> Path:
     for od in COMFY_OUTPUT_DIRS:
         if not od.exists():
             continue
-        for ext in [".stl", ".obj", ".glb"]:
+        for ext in (".stl", ".obj", ".glb"):
             for suffix in ("_raw", "_polished", "_wrapped"):
                 c = od / f"{model_name}{suffix}{ext}"
-                if c.exists():
+                if c.exists() and (started_after <= 0.0 or c.stat().st_mtime >= started_after - 2.0):
                     return c
-                matches = sorted(od.glob(f"{model_name}{suffix}*{ext}"), key=lambda x: x.stat().st_mtime, reverse=True)
+                matches = [
+                    m for m in od.glob(f"{model_name}{suffix}*{ext}")
+                    if started_after <= 0.0 or m.stat().st_mtime >= started_after - 2.0
+                ]
+                matches.sort(key=lambda x: x.stat().st_mtime, reverse=True)
                 if matches:
                     return matches[0]
 
-    for od in COMFY_OUTPUT_DIRS:
-        if od.exists():
-            candidates = list(od.glob("*.stl")) + list(od.glob("*.obj"))
-            if candidates:
-                candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-                return candidates[0]
-
-    raise FileNotFoundError(f"Could not locate generated 3D mesh for {model_name}")
+    raise FileNotFoundError(
+        f"Could not locate generated 3D mesh for '{model_name}' in ComfyUI outputs "
+        f"({[str(d) for d in COMFY_OUTPUT_DIRS]})."
+    )
 
 
 def polish_mesh_geometrypack(
@@ -1175,10 +1354,10 @@ def polish_mesh_geometrypack(
     extract_outer_hull: bool = True,
     run_audit: bool = True,
 ) -> dict:
-    """Polishes a mesh via ComfyUI-GeometryPack and grounds/cuts the bottom cleanly in Blender."""
+    """Polishes a mesh via ComfyUI-GeometryPack and grounds/cuts the bottom cleanly."""
     ensure_comfyui_running()
     rel_mesh = _stage_input_mesh(input_mesh)
-    stem = Path(output_stl).stem
+    stem = sanitize_model_name(Path(output_stl).stem)
     wf = build_geometrypack_polish_workflow(
         mesh_rel_path=rel_mesh,
         output_name=stem,
@@ -1190,9 +1369,10 @@ def polish_mesh_geometrypack(
         offset_percent=offset_percent,
         extract_outer_hull=extract_outer_hull,
     )
+    t_submit = time.time()
     prompt_id, _ = submit_workflow(wf)
     item = wait_for_prompt(prompt_id)
-    raw_polished = _locate_generated_mesh(item, stem)
+    raw_polished = _locate_generated_mesh(item, stem, started_after=t_submit)
 
     Path(output_stl).parent.mkdir(parents=True, exist_ok=True)
     from blender_mesh_tools import planar_bed_cut
@@ -1223,15 +1403,35 @@ def _postprocess_raw_mesh(
                 bed_cut_mm=bed_cut_mm,
                 run_audit=True,
             )
-            if report.get("is_watertight") and report.get("bodies") == 1:
+            topo = report.get("topology") or {}
+            shell_count = topo.get("shell_count", report.get("bodies", 0))
+            if report.get("is_watertight") and shell_count == 1:
                 return report
-            print(f"[!] GeometryPack '{postprocess}' was not single-body watertight; falling back to Blender Voxel Remesh...")
+            print(
+                f"[!] GeometryPack '{postprocess}' was not single-body watertight "
+                f"(watertight={report.get('is_watertight')}, shells={shell_count}); "
+                "falling back to Blender Voxel Remesh..."
+            )
         except Exception as exc:
             print(f"[!] GeometryPack '{postprocess}' failed ({exc}); falling back to Blender Voxel Remesh...")
 
     repair_and_remesh(scaled_stl, out_stl, voxel_size=voxel_remesh_mm, bed_cut_mm=bed_cut_mm, max_faces=250000)
     report, _ = run_dfm_audit(out_stl)
     return report
+
+
+def _normalize_and_scale_mesh(raw_file: Path, scaled_tmp: str, target_height_mm: float, y_up_to_z_up: bool = False):
+    import numpy as np
+    import trimesh
+
+    mesh = trimesh.load(str(raw_file), force="mesh")
+    if y_up_to_z_up:
+        rot = trimesh.transformations.rotation_matrix(np.radians(90.0), [1.0, 0.0, 0.0])
+        mesh.apply_transform(rot)
+    current_h = float(mesh.extents[2])
+    if current_h > 1e-6 and target_height_mm > 0 and abs(current_h - target_height_mm) > 0.5:
+        mesh.apply_scale(float(target_height_mm) / current_h)
+    mesh.export(scaled_tmp)
 
 
 def refine_cad_mesh(
@@ -1243,8 +1443,10 @@ def refine_cad_mesh(
     target_height_mm: float = None,
     postprocess: str = "crisp",
     bed_cut_mm: float = 0.40,
+    y_up_to_z_up: bool = False,
 ) -> dict:
     """Refines a CAD/Blender blockout mesh with organic details guided by a concept image."""
+    model_name = sanitize_model_name(model_name)
     ensure_comfyui_running()
 
     blockout_abs = Path(blockout_mesh_path).resolve()
@@ -1261,23 +1463,21 @@ def refine_cad_mesh(
 
     image_name = _stage_input_image(concept_image_path)
     wf = build_trellis_refine_workflow(str(blockout_abs), image_name, model_name, resolution=resolution)
+    t_submit = time.time()
     prompt_id, _ = submit_workflow(wf)
     history_item = wait_for_prompt(prompt_id)
-    raw_file = _locate_generated_mesh(history_item, model_name)
+    raw_file = _locate_generated_mesh(history_item, model_name, started_after=t_submit)
 
     os.makedirs(target_dir, exist_ok=True)
     scaled_tmp = os.path.join(target_dir, f"{model_name}_scaled_tmp.stl")
     out_stl = os.path.join(target_dir, f"{model_name}.stl")
     out_3mf = os.path.join(target_dir, f"{model_name}.3mf")
 
-    mesh = trimesh.load(str(raw_file), force="mesh")
-    current_h = mesh.extents[2]
-    if current_h > 0 and abs(current_h - target_height_mm) > 1.0:
-        mesh.apply_scale(target_height_mm / current_h)
-    mesh.export(scaled_tmp)
-
-    report = _postprocess_raw_mesh(scaled_tmp, out_stl, postprocess=postprocess, bed_cut_mm=bed_cut_mm)
-    Path(scaled_tmp).unlink(missing_ok=True)
+    try:
+        _normalize_and_scale_mesh(raw_file, scaled_tmp, target_height_mm, y_up_to_z_up=y_up_to_z_up)
+        report = _postprocess_raw_mesh(scaled_tmp, out_stl, postprocess=postprocess, bed_cut_mm=bed_cut_mm)
+    finally:
+        Path(scaled_tmp).unlink(missing_ok=True)
 
     clean_m = trimesh.load(out_stl, force="mesh")
     clean_m.export(out_3mf)
@@ -1295,7 +1495,9 @@ def generate_3d(
     bed_cut_mm: float = 0.40,
     extra_views: dict = None,
     postprocess: str = "crisp",
+    y_up_to_z_up: bool = False,
 ) -> dict:
+    model_name = sanitize_model_name(model_name)
     ensure_comfyui_running()
 
     if target_dir is None:
@@ -1333,9 +1535,10 @@ def generate_3d(
     else:
         raise ValueError(f"Unknown engine: {engine}. Choose 'trellis', 'trellis_mv', 'hunyuan', or 'hunyuan_mv'.")
 
+    t_submit = time.time()
     prompt_id, _ = submit_workflow(workflow)
     history_item = wait_for_prompt(prompt_id)
-    raw_file = _locate_generated_mesh(history_item, model_name)
+    raw_file = _locate_generated_mesh(history_item, model_name, started_after=t_submit)
 
     os.makedirs(target_dir, exist_ok=True)
     scaled_tmp = os.path.join(target_dir, f"{model_name}_scaled_tmp.stl")
@@ -1343,24 +1546,20 @@ def generate_3d(
     out_3mf = os.path.join(target_dir, f"{model_name}.3mf")
 
     import trimesh
-    mesh = trimesh.load(str(raw_file), force="mesh")
-    current_h = mesh.extents[2]
-    if current_h > 0 and abs(current_h - target_height_mm) > 1.0:
-        mesh.apply_scale(target_height_mm / current_h)
-    mesh.export(scaled_tmp)
-
-    report = _postprocess_raw_mesh(
-        scaled_tmp,
-        out_stl,
-        postprocess=postprocess,
-        voxel_remesh_mm=voxel_remesh_mm,
-        bed_cut_mm=bed_cut_mm,
-    )
-    Path(scaled_tmp).unlink(missing_ok=True)
+    try:
+        _normalize_and_scale_mesh(raw_file, scaled_tmp, target_height_mm, y_up_to_z_up=y_up_to_z_up)
+        report = _postprocess_raw_mesh(
+            scaled_tmp,
+            out_stl,
+            postprocess=postprocess,
+            voxel_remesh_mm=voxel_remesh_mm,
+            bed_cut_mm=bed_cut_mm,
+        )
+    finally:
+        Path(scaled_tmp).unlink(missing_ok=True)
 
     clean_m = trimesh.load(out_stl, force="mesh")
     clean_m.export(out_3mf)
-
     return report
 
 
@@ -1381,7 +1580,7 @@ def _print_status():
 
     print("\n=== COMFYUI MULTI-ENGINE STATUS (P1S) ===")
     print(f"URL:               {COMFYUI_URL}")
-    print(f"Server:            {'ONLINE' if alive else 'OFFLINE (run start_comfyui.bat)'}")
+    print(f"Server:            {'ONLINE' if alive else 'OFFLINE (run scripts/start_comfyui.bat or --start)'}")
     print(f"Trellis 2 (1024):  {'READY' if has_trellis else 'MISSING'}")
     print(f"Hunyuan 2.1:       {'READY' if has_v21 else 'MISSING (fallback v2.0)'}")
     print(f"GeometryPack:      {'READY' if has_geompack else 'MISSING'}")
@@ -1391,17 +1590,22 @@ def _print_status():
     print(f"FLUX.2 Klein 9B:   {'READY' if has_klein else 'MISSING (fallback Flux.1)'}")
     print(f"Qwen-Image 2.1:    {'READY' if has_qwen else 'MISSING'}")
     print(f"4x-UltraSharpV2:   {'READY' if has_upscale else 'MISSING'}")
-    print(f"Workflows:         {WORKFLOWS_DIR} ({[p.name for p in WORKFLOWS_DIR.glob('*.json')]})")
     print("=========================================\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description="ComfyUI 3D Multi-Engine Client (Bambu Lab P1S)")
-    parser.add_argument("--image", help="Optional concept image to convert to 3D or refine", default=None)
+    parser.add_argument("--image", help="Optional concept image (front view) to convert to 3D or refine", default=None)
+    parser.add_argument("--back", help="Optional back view image for trellis_mv / hunyuan_mv", default=None)
+    parser.add_argument("--left", help="Optional left view image for trellis_mv / hunyuan_mv", default=None)
+    parser.add_argument("--right", help="Optional right view image for trellis_mv / hunyuan_mv", default=None)
+    parser.add_argument("--top", help="Optional top view image for trellis_mv", default=None)
+    parser.add_argument("--bottom", help="Optional bottom view image for trellis_mv", default=None)
     parser.add_argument("--name", help="Model/project name", default="ai_model")
     parser.add_argument("--engine", choices=["trellis", "trellis_mv", "hunyuan", "hunyuan_mv"], default="trellis")
     parser.add_argument("--resolution", choices=["512", "1024", "1024_cascade", "1536_cascade"], default="1024_cascade")
-    parser.add_argument("--height", type=float, default=80.0, help="Target Z height in mm")
+    parser.add_argument("--height", type=float, default=None, help="Target Z height in mm (default 80 for generate_3d; blockout Z for --refine-mesh)")
+    parser.add_argument("--y-up-to-z-up", action="store_true", help="Rotate raw mesh +90 deg around X before scaling")
     parser.add_argument("--postprocess", choices=["crisp", "alpha_wrap", "voxel"], default="crisp", help="Mesh healing mode")
     parser.add_argument("--polish", help="Standalone GeometryPack polish + bed-cut on an existing mesh", default=None)
     parser.add_argument("--refine-mesh", help="CAD/Blender blockout mesh for Trellis 2 refinement (requires --image)", default=None)
@@ -1444,8 +1648,9 @@ def main():
             args.image,
             args.name,
             resolution=args.resolution,
-            target_height_mm=args.height if args.height != 80.0 else None,
+            target_height_mm=args.height,
             postprocess=args.postprocess,
+            y_up_to_z_up=args.y_up_to_z_up,
         )
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return
@@ -1472,13 +1677,24 @@ def main():
         return
 
     if args.image:
+        extra_views = {
+            k: v for k, v in (
+                ("back", args.back),
+                ("left", args.left),
+                ("right", args.right),
+                ("top", args.top),
+                ("bottom", args.bottom),
+            ) if v
+        }
         rep = generate_3d(
             args.image,
             args.name,
             engine=args.engine,
             resolution=args.resolution,
-            target_height_mm=args.height,
+            target_height_mm=80.0 if args.height is None else args.height,
+            extra_views=extra_views or None,
             postprocess=args.postprocess,
+            y_up_to_z_up=args.y_up_to_z_up,
         )
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return

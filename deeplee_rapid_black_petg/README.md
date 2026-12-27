@@ -26,7 +26,8 @@ Empirically calibrated black PETG profile tuned specifically for **DeepLee PETG 
 | **Elephant's Foot Comp.** | `0.10 mm` | `0.08 mm` | `0.15 mm` | `0.15 mm` |
 | **Retraction** | `0.5 mm @ 30 mm/s` | `0.7 mm @ 35 mm/s` | `0.80 mm @ 45 mm/s` *(80% before wipe)* | `0.5 mm @ 35 mm/s` |
 | **Z-Hop** | `0.15 mm` Slope Lift | `0.25 mm` Slope Lift | `0.30 mm` Spiral Lift | `0.30 mm` Slope Lift |
-| **Part Cooling Fan** | `30–65%` | `25–50%` | `35–65%` | `30–60%` |
+| **Part Cooling Fan** | `30–65%` | `25–50%` | `35–65%` *(starts L2, full L3)* | `30–60%` |
+| **End Anti-Stringing** | — | — | `M104 S195 + G1 E-1.6 F3600` before park | — |
 | **Overhang Fan** | `100%` (`>= 10%`) | `100%` (`>= 10%`) | `100%` (`>= 10%`) | `100%` (`>= 10%`) |
 | **Auxiliary Cooling Fan** | **`0%` (OFF)** | **`0%` (OFF)** | **`0%` (OFF)** | **`0%` (OFF)** |
 | **Exhaust Fan** | `40%` | `40%` | `40%` | `40%` |

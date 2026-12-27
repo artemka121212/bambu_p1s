@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bambu-p1s-3d-studio"
+version = "2.9.2"
+description = "Autonomous CAD, DFM, Blender 5.2, and Bambu Studio / OrcaSlicer engineering pipeline for Bambu Lab P1S + AMS"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "build123d>=0.13.0",
+    "trimesh>=4.5.0",
+    "networkx>=3.0",
+    "lxml>=5.0",
+    "shapely>=2.0.0",
+    "manifold3d>=3.0.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "rtree>=1.2.0",
+    "paho-mqtt>=2.1.0",
+    "matplotlib>=3.9.0",
+    "pillow>=11.0.0",
+    "opencv-python-headless>=4.10.0",
+    "fpdf2>=2.8.0",
+    "svgpathtools>=1.6.1",
+    "requests>=2.32.0",
+    "python-dotenv>=1.0.0",
+    "bd-warehouse @ git+https://github.com/gumyr/bd_warehouse.git@48c507baac94231e2eb2c4032848719660f964dc",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+norecursedirs = ["projects", "work", "output", "models", ".agents", ".git"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["scripts", "tests"]
+exclude = ["projects", "work", "output", "models"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]

@@ -39,7 +39,7 @@ Connects to the local ComfyUI server (`COMFYUI_URL` in `.env`, default `http://1
 4. **GeometryPack Crisp Polishing vs Voxel Fallback (`--postprocess`)**:
    - **`crisp` (default)**: `GeomPackFillHoles_PyMeshFix` -> `GeomPackRemeshSelfIntersections` (CGAL outer hull) -> `GeomPackSharpen_TwoStep` (preserves sharp armor/ornament creases for 0.4 mm P1S printing) -> `GeomPackDecimate_QuadricEdgeCollapse` (`200k` faces) -> non-destructive `blender_mesh_tools.py bed-cut` (`0.40 mm` planar bottom cut + `Z = 0` grounding).
    - **`alpha_wrap`**: CGAL watertight `GeomPackAlphaWrap` + `QuadricEdgeCollapse` + `bed-cut` for severely broken/non-manifold meshes.
-   - **`voxel` (automatic fallback)**: Blender `0.30 mm` Voxel Remesh (`<= 250k` faces) + `0.40 mm` planar bed cut if GeometryPack errors or fails `is_watertight` / `bodies == 1`.
+   - **`voxel` (automatic fallback)**: Blender `0.30 mm` Voxel Remesh (`<= 250k` faces) + `0.40 mm` planar bed cut if GeometryPack errors or fails `is_watertight` / `topology.shell_count == 1`.
 
 5. **Depth Maps, Chord Heightmaps & Seamless Tileable Reliefs (`relief_generator.py`)**:
    - **Depth-Anything-V2-Large (`--depth-from`, optional `--upscale` via `4x-UltraSharpV2`)**: Extracts clean relative depth maps from photos/artwork.
@@ -49,6 +49,7 @@ Connects to the local ComfyUI server (`COMFYUI_URL` in `.env`, default `http://1
    python scripts\comfy_3d_client.py --concept "stylized dragon miniature" --concept-backend flux2_klein
    python scripts\comfy_3d_client.py --free-vram
    python scripts\comfy_3d_client.py --image "concept.png" --name "dragon_statue" --engine trellis --postprocess crisp --height 90
+   python scripts\comfy_3d_client.py --image "front.png" --back "back.png" --left "left.png" --right "right.png" --name "dragon_mv" --engine trellis_mv --height 90
    python scripts\comfy_3d_client.py --refine-mesh "cad_blockout.stl" --image "concept.png" --name "sculpted_housing"
    python scripts\comfy_3d_client.py --polish "raw_mesh.stl" --postprocess crisp
    python scripts\comfy_3d_client.py --depth-from "photo.png" --upscale --to-stl "projects\relief\models\photo_relief.stl" --width-mm 120

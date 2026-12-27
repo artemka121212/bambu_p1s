@@ -33,7 +33,7 @@ For exact fastener clearances, brass heat-set insert pockets, magnet pockets, an
              Cylinder(radius=25.0, height=60.0, align=(Align.CENTER, Align.CENTER, Align.MIN))
 
      part = finalize_hollow_part(outer.part, cavity.part)
-     export_cad_part(part, "clean_hollow_cup")
+     export_cad_part(part, "clean_hollow_cup", target_dir="projects/my_cup/models")
      ```
 
 2. **Self-Supporting Internal Ceilings & Horizontal Bores**:

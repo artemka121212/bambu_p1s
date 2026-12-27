@@ -1,16 +1,19 @@
 """
-Bambu Lab P1S MQTT, Implicit FTPS & Chamber Camera Client
---------------------------------------------------------
+Bambu Lab P1S / X2D MQTT, Implicit FTPS & Chamber Camera Client
+---------------------------------------------------------------
 Provides live telemetry, AMS filament tracking, humidity safety warnings,
-Implicit FTPS (port 990) SD card listing/upload, RTSP chamber camera snapshot,
-light/print controls, and confirmation-gated remote print start for Bambu Lab P1S.
-Reads BAMBU_IP, BAMBU_SERIAL, and BAMBU_ACCESS_CODE from .env or environment.
+Implicit FTPS (port 990) SD card listing/upload, chamber camera snapshots
+(P1S port 6000 TLS / X2D RTSPS port 322), light/print controls, active chamber
+preheat (X2D), and confirmation-gated remote print start.
+Reads BAMBU_* (P1S) or BAMBU_X2D_* (X2D) credentials from .env or environment.
 """
 
 import argparse
+import datetime
 import ftplib
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -18,6 +21,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -27,6 +31,13 @@ try:
     import spool_ledger
 except ImportError:
     spool_ledger = None
+
+from printer_profiles import (
+    get_ledger_path,
+    get_printer_spec,
+    normalize_printer_key,
+    resolve_printer_credentials,
+)
 
 try:
     from dotenv import load_dotenv
@@ -174,20 +185,25 @@ def send_notification(title: str, message: str, enable_toast: bool = True, enabl
 
     if enable_toast and sys.platform == "win32":
         try:
-            safe_t = title.replace("'", " ").replace('"', " ")
-            safe_m = message.replace("'", " ").replace('"', " ")
+            # Pass text strictly through environment variables (zero PowerShell string interpolation)
+            clean_t = re.sub(r"[\x00-\x1f\x7f]", " ", str(title or "BambuP1S"))[:200]
+            clean_m = re.sub(r"[\x00-\x1f\x7f]", " ", str(message or ""))[:500]
+            env = os.environ.copy()
+            env["P1S_TOAST_TITLE"] = clean_t
+            env["P1S_TOAST_MSG"] = clean_m
             ps = (
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
                 "$tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
                 "[Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
                 "$nodes = $tpl.GetElementsByTagName('text'); "
-                f"$nodes.Item(0).AppendChild($tpl.CreateTextNode('{safe_t}')) > $null; "
-                f"$nodes.Item(1).AppendChild($tpl.CreateTextNode('{safe_m}')) > $null; "
+                "$nodes.Item(0).AppendChild($tpl.CreateTextNode($env:P1S_TOAST_TITLE)) > $null; "
+                "$nodes.Item(1).AppendChild($tpl.CreateTextNode($env:P1S_TOAST_MSG)) > $null; "
                 "$toast = [Windows.UI.Notifications.ToastNotification]::new($tpl); "
                 "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('BambuP1S').Show($toast);"
             )
             r = subprocess.run(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                env=env,
                 capture_output=True,
                 timeout=6,
             )
@@ -216,7 +232,8 @@ def analyze_camera_frame_for_failure(
     if not curr_p.exists():
         raise FileNotFoundError(f"Camera frame not found: {curr_p}")
 
-    img = cv2.imread(str(curr_p))
+    # Unicode-safe image read on Windows
+    img = cv2.imdecode(np.fromfile(str(curr_p), dtype=np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError(f"Failed to decode camera frame: {curr_p}")
 
@@ -226,7 +243,7 @@ def analyze_camera_frame_for_failure(
     roi = img[y0:y1, x0:x1]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
 
-    # Optional ONNX spaghetti model path (Obico/YOLO style classifier or detector)
+    # Optional ONNX spaghetti model path (strictly validates output tensor schema — never mixes bbox coords with scores)
     model_path = onnx_model_path or os.getenv("SPAGHETTI_ONNX_MODEL", "").strip()
     if model_path and Path(model_path).is_file():
         try:
@@ -241,10 +258,41 @@ def analyze_camera_frame_for_failure(
             rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
             tensor = np.transpose(rgb, (2, 0, 1))[None, ...]
             outs = sess.run(None, {inp.name: tensor})
-            flat = np.concatenate([np.asarray(o, dtype=np.float32).ravel() for o in outs])
-            # Clamp score into [0, 1] via sigmoid if logits are outside [0, 1]
-            raw_max = float(np.max(flat)) if flat.size else 0.0
-            score = raw_max if 0.0 <= raw_max <= 1.0 else float(1.0 / (1.0 + np.exp(-np.clip(raw_max, -20, 20))))
+            arr = np.asarray(outs[0], dtype=np.float32)
+            # Case A: binary/2-class classifier output: (1, 1), (1, 2), (1,), (2,)
+            if arr.ndim <= 2 and arr.size in (1, 2):
+                vec = arr.ravel()
+                if vec.size == 1:
+                    v = float(vec[0])
+                    score = v if 0.0 <= v <= 1.0 else float(1.0 / (1.0 + np.exp(-np.clip(v, -20.0, 20.0))))
+                else:
+                    if np.all((vec >= 0.0) & (vec <= 1.0)) and abs(float(np.sum(vec)) - 1.0) <= 0.05:
+                        score = float(vec[1])
+                    else:
+                        ex = np.exp(np.clip(vec - float(np.max(vec)), -20.0, 20.0))
+                        score = float(ex[1] / np.sum(ex))
+            # Case B: YOLO-style detector output: (1, N, 5+C) or (1, 4+C, N) — inspect ONLY confidence columns, NEVER xywh!
+            elif arr.ndim == 3 and arr.shape[0] == 1:
+                a2 = arr[0]
+                if a2.shape[1] >= 5 and a2.shape[0] >= a2.shape[1]:
+                    # (N, 4 + obj + classes)
+                    conf_mat = a2[:, 4:]
+                    if conf_mat.shape[1] >= 2:
+                        scores_arr = conf_mat[:, 0] * np.max(conf_mat[:, 1:], axis=1)
+                    else:
+                        scores_arr = conf_mat[:, 0]
+                elif a2.shape[0] >= 5 and a2.shape[1] > a2.shape[0]:
+                    # YOLOv8 transposed (4 + classes, N)
+                    conf_mat = a2[4:, :]
+                    scores_arr = np.max(conf_mat, axis=0)
+                else:
+                    raise ValueError(f"Unrecognized 3D ONNX detector output shape: {arr.shape}")
+                raw_max = float(np.max(scores_arr)) if scores_arr.size else 0.0
+                if raw_max < -20.0 or raw_max > 20.0:
+                    raise ValueError(f"ONNX confidence column out of range ({raw_max:.2f}); refusing bbox-coord misparse")
+                score = raw_max if 0.0 <= raw_max <= 1.0 else float(1.0 / (1.0 + np.exp(-raw_max)))
+            else:
+                raise ValueError(f"Unsupported ONNX output tensor shape {arr.shape}; falling back to OpenCV")
             score = round(max(0.0, min(1.0, score)), 4)
             return {
                 "backend": "onnx",
@@ -283,7 +331,7 @@ def analyze_camera_frame_for_failure(
     entropy_term = min(1.0, max(0.0, (orient_entropy - 0.78) / 0.20))
     frame_delta = 0.0
     if prev_img_path and Path(prev_img_path).exists():
-        prev = cv2.imread(str(prev_img_path))
+        prev = cv2.imdecode(np.fromfile(str(prev_img_path), dtype=np.uint8), cv2.IMREAD_COLOR)
         if prev is not None and prev.shape == img.shape:
             prev_gray = cv2.cvtColor(prev[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
             diff = cv2.absdiff(blur, cv2.GaussianBlur(prev_gray, (3, 3), 0))
@@ -349,7 +397,16 @@ def inspect_3mf_plate(path_to_3mf: str, plate_index: int = 1) -> dict:
                         target_plate = pl
                         break
                 if target_plate is None:
-                    target_plate = plates[0]
+                    if len(plates) == 1 and int(plate_index) == 1:
+                        target_plate = plates[0]
+                    else:
+                        avail = [
+                            next((md.attrib.get("value") for md in pl.findall("metadata") if md.attrib.get("key") == "index"), "?")
+                            for pl in plates
+                        ]
+                        raise ValueError(
+                            f"Plate index {plate_index} not found in {src.name} (available plates: {avail})."
+                        )
 
                 objects = []
                 filaments = []
@@ -506,18 +563,112 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
         return self.voidresp()
 
 
+def _deep_merge(dst: dict, src: dict) -> dict:
+    """Recursively merges MQTT delta dicts so partial updates never wipe nested ams/vt_tray trees."""
+    for k, v in (src or {}).items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _deep_merge(dst[k], v)
+        else:
+            dst[k] = v
+    return dst
+
+
+def _safe_int(val, default: int = -1) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+
+def _is_mqtt_error(err_code) -> bool:
+    if err_code is None:
+        return False
+    if isinstance(err_code, (int, float)):
+        return int(err_code) != 0
+    s = str(err_code).strip()
+    return bool(s and s != "0")
+
+
+def _sanitize_sd_path(remote_path: str, require_printable: bool = False) -> str:
+    """Validates and normalizes a remote SD card path, blocking traversal, CRLF, and system folders."""
+    raw = str(remote_path or "").strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Invalid remote SD path: {remote_path!r}")
+    norm = raw.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ValueError(f"Path traversal forbidden in remote SD path: {remote_path!r}")
+    clean = "/" + "/".join(parts)
+    if require_printable:
+        lower = clean.lower()
+        protected_roots = ("/recorder/", "/logger/", "/ipcam/", "/timelapse/", "/cache/", "/model/")
+        if any(lower.startswith(pr) for pr in protected_roots) or lower in (
+            "/recorder", "/logger", "/ipcam", "/timelapse", "/cache", "/model"
+        ):
+            raise PermissionError(f"Refusing destructive operation inside protected SD folder: {clean}")
+        if not lower.endswith((".3mf", ".gcode")):
+            raise PermissionError(f"Refusing deletion of non-printable file '{clean}' (only .3mf/.gcode allowed).")
+    return clean
+
+
+def _parse_ftp_list_mtime(month_s: str, day_s: str, year_or_time: str) -> float | None:
+    """Parses POSIX FTP LIST timestamp ('Dec 26 14:30' or 'Dec 26 2025') to Unix epoch."""
+    now = datetime.datetime.now()
+    try:
+        if ":" in year_or_time:
+            dt = datetime.datetime.strptime(f"{now.year} {month_s} {day_s} {year_or_time}", "%Y %b %d %H:%M")
+            if dt > now + datetime.timedelta(days=2):
+                dt = dt.replace(year=now.year - 1)
+        else:
+            dt = datetime.datetime.strptime(f"{year_or_time} {month_s} {day_s}", "%Y %b %d")
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _material_family_match(req_type: str, loaded_mat: str, loaded_type: str) -> bool:
+    """Strictly compares required vs loaded filament families (distinguishing SUPPORT interfaces from base plastics)."""
+    req = str(req_type or "").upper().strip()
+    if not req or req == "UNKNOWN":
+        return True
+    l_all = f"{loaded_type} {loaded_mat}".upper()
+    if "SUPPORT" in req:
+        return "SUPPORT" in l_all
+    if "SUPPORT" in l_all:
+        return False
+    for fam in ("PETG", "PLA", "TPU", "ABS", "ASA", "PA", "PC"):
+        if fam in req:
+            return fam in l_all
+    req_base = req.split("-")[0].split()[0]
+    return bool(req_base and req_base in l_all)
+
+
 class BambuP1SClient:
-    def __init__(self, ip=None, serial=None, access_code=None):
-        self.ip = ip or DEFAULT_IP
-        self.serial = serial or DEFAULT_SERIAL
-        self.access_code = access_code or DEFAULT_ACCESS_CODE
+    def __init__(self, ip=None, serial=None, access_code=None, printer=None):
+        self.printer_key = normalize_printer_key(printer)
+        self.printer_spec = get_printer_spec(self.printer_key)
+        self.ledger_path = get_ledger_path(self.printer_key)
+        env_ip, env_serial, env_code = resolve_printer_credentials(self.printer_key)
+        if self.printer_key == "p1s":
+            self.ip = ip or env_ip or DEFAULT_IP
+            self.serial = serial or env_serial or DEFAULT_SERIAL
+            self.access_code = access_code or env_code or DEFAULT_ACCESS_CODE
+        else:
+            self.ip = ip or env_ip
+            self.serial = serial or env_serial
+            self.access_code = access_code or env_code
         self.last_report = {}
         self.connected = False
         self._seq = 0
+        self._last_cmd_ack = None
 
         if not self.ip or not self.serial or not self.access_code:
+            prefix = self.printer_spec["env_prefix"]
             raise ValueError(
-                "Missing Bambu Lab P1S credentials (BAMBU_IP, BAMBU_SERIAL, BAMBU_ACCESS_CODE). "
+                f"Missing {self.printer_spec['display_name']} credentials "
+                f"({prefix}_IP, {prefix}_SERIAL, {prefix}_ACCESS_CODE). "
                 "Configure them in d:\\AI\\3d\\.env (see .env.example)."
             )
 
@@ -526,7 +677,10 @@ class BambuP1SClient:
         return str(self._seq)
 
     def _create_mqtt_client(self):
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"p1s_client_{int(time.time())}")
+        client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"p1s_client_{uuid.uuid4().hex[:12]}",
+        )
         client.username_pw_set(MQTT_USER, self.access_code)
         client.tls_set(cert_reqs=ssl.CERT_NONE)
         client.tls_insecure_set(True)
@@ -595,9 +749,10 @@ class BambuP1SClient:
         return ftps
 
     def get_status(self, timeout=4.0):
-        """Fetch latest telemetry snapshot from printer."""
+        """Fetch latest telemetry snapshot from printer using recursive deep-merge."""
         client = self._create_mqtt_client()
-        result = {}
+        result: dict = {}
+        self.connected = False
 
         def on_connect(c, userdata, flags, rc, properties=None):
             if rc == 0:
@@ -611,9 +766,9 @@ class BambuP1SClient:
         def on_message(c, userdata, msg):
             try:
                 payload = json.loads(msg.payload.decode("utf-8"))
-                if "print" in payload:
-                    result.update(payload["print"])
-                if "info" in payload and payload["info"].get("command") == "get_version":
+                if "print" in payload and isinstance(payload["print"], dict):
+                    _deep_merge(result, payload["print"])
+                if "info" in payload and isinstance(payload["info"], dict) and payload["info"].get("command") == "get_version":
                     result["_version_info"] = payload["info"]
             except Exception as e:
                 print(f"[!] MQTT decode error: {e}", file=sys.stderr)
@@ -626,28 +781,89 @@ class BambuP1SClient:
             client.loop_start()
             start = time.time()
             while time.time() - start < timeout:
-                if len(result) > 10 and ("_version_info" in result or (time.time() - start) >= 1.5):
+                has_core = ("gcode_state" in result) and (
+                    "ams" in result or "nozzle_temper" in result or "bed_temper" in result
+                )
+                if has_core and ("_version_info" in result or (time.time() - start) >= 1.8):
                     break
-                time.sleep(0.15)
+                time.sleep(0.12)
+        except Exception as exc:
+            print(f"[!] MQTT connection failed ({self.ip}:{MQTT_PORT}): {exc}", file=sys.stderr)
         finally:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
             client.loop_stop()
-            client.disconnect()
 
         self.last_report = result
         return result
 
     def get_formatted_summary(self, status=None):
-        """Return structured status dictionary (with backwards-compatible keys)."""
+        """Return structured status dictionary (with backwards-compatible keys + multi-AMS & vt_tray)."""
         if status is None:
             status = self.get_status()
 
-        ams_data = status.get("ams", {})
-        ams_list = ams_data.get("ams", [])
+        reachable = bool(status)
+        if not reachable:
+            return {
+                "printer": self.printer_spec["display_name"],
+                "printer_key": self.printer_key,
+                "reachable": False,
+                "firmware_version": "Unknown",
+                "ams_firmware": [],
+                "firmware_modules": {},
+                "state": "OFFLINE",
+                "stage_code": 255,
+                "stage_name": "Offline / Unreachable",
+                "current_task": "None",
+                "progress_percent": 0,
+                "remaining_time_minutes": 0,
+                "layer_num": 0,
+                "total_layer_num": 0,
+                "speed_level": 2,
+                "speed_label": "Unknown",
+                "speed_magnitude": 100,
+                "nozzle_diameter_mm": None,
+                "nozzles_mm": [],
+                "nozzle_type": "unknown",
+                "temperatures": {
+                    "nozzle_actual": None,
+                    "nozzle_target": None,
+                    "bed_actual": None,
+                    "bed_target": None,
+                    "chamber": None,
+                    "chamber_target": None,
+                },
+                "bed_safe_to_remove": False,
+                "fans": {"part_cooling": "0", "heatbreak": "0", "auxiliary": "0", "exhaust": "0"},
+                "hms_alerts": [],
+                "print_error": 0,
+                "ams_humidity": "Unknown",
+                "ams_humidity_grade": "Unknown",
+                "ams_humidity_rh_pct": "N/A",
+                "ams_temp": "Unknown",
+                "ams_dry_time_min": 0,
+                "ams_drying_active": False,
+                "ams_tray_now": "255",
+                "ams_unit_id": 0,
+                "ams_slots": [],
+                "ams_spools": [],
+                "external_spool": None,
+                "warnings": [
+                    "Printer MQTT unreachable — telemetry unavailable. "
+                    "Do NOT assume the printer is idle or the bed is cool."
+                ],
+                "wifi_signal": "N/A",
+            }
+
+        ams_data = status.get("ams", {}) or {}
+        ams_list = ams_data.get("ams", []) or []
         trays = []
         humidity_idx = ams_list[0].get("humidity", "Unknown") if ams_list else "No AMS"
         humidity_rh_raw = ams_list[0].get("humidity_raw") if ams_list else None
-        ams_dry_time_min = int(ams_list[0].get("dry_time", 0) or 0) if ams_list else 0
-        ams_unit_id = int(ams_list[0].get("id", 0)) if ams_list and str(ams_list[0].get("id", "")).isdigit() else 0
+        ams_dry_time_min = max((_safe_int(u.get("dry_time"), 0) for u in ams_list), default=0)
+        ams_unit_id = _safe_int(ams_list[0].get("id"), 0) if ams_list else 0
         tray_now = str(ams_data.get("tray_now", "255"))
         humidity_grade = "Unknown"
 
@@ -656,28 +872,37 @@ class BambuP1SClient:
         except (ValueError, TypeError):
             pass
 
-        if ams_list:
-            unit = ams_list[0]
-            for t in unit.get("tray", []):
-                t_id = t.get("id")
-                tray_type = t.get("tray_type", "Empty")
-                sub_brand = t.get("tray_sub_brands", "")
-                tray_info_idx = t.get("tray_info_idx", "")
-                color = t.get("tray_color", "")
+        for u_pos, unit in enumerate(ams_list):
+            u_id = _safe_int(unit.get("id"), u_pos)
+            u_hum = unit.get("humidity", humidity_idx)
+            for t in unit.get("tray", []) or []:
+                t_id_i = _safe_int(t.get("id"), -1)
+                tray_type = t.get("tray_type", "") or ""
+                sub_brand = t.get("tray_sub_brands", "") or ""
+                tray_info_idx = t.get("tray_info_idx", "") or ""
+                color = t.get("tray_color", "") or ""
                 k_val = t.get("k", 0.0)
-                cali_idx = int(t.get("cali_idx", -1)) if t.get("cali_idx") is not None else -1
-                remain = t.get("remain", -1)
-                t_min = t.get("nozzle_temp_min", 0)
-                t_max = t.get("nozzle_temp_max", 0)
+                cali_idx = _safe_int(t.get("cali_idx"), -1)
+                remain = _safe_int(t.get("remain"), -1)
+                tray_weight_g = float(_safe_int(t.get("tray_weight"), 1000) or 1000)
+                t_min = _safe_int(t.get("nozzle_temp_min"), 0)
+                t_max = _safe_int(t.get("nozzle_temp_max"), 0)
 
-                slot_1based = int(t_id) + 1 if t_id is not None else "?"
-                ledger_entry = spool_ledger.get_slot(slot_1based) if (spool_ledger and isinstance(slot_1based, int)) else None
+                slot_1based = (u_id * 4 + t_id_i + 1) if t_id_i >= 0 else "?"
+                ledger_entry = (
+                    spool_ledger.get_slot(slot_1based, path=self.ledger_path)
+                    if (spool_ledger and isinstance(slot_1based, int) and 1 <= slot_1based <= 4)
+                    else None
+                )
                 trays.append({
                     "slot": slot_1based,
+                    "ams_unit": u_id,
+                    "ams_humidity": u_hum,
                     "material": f"{tray_type} {sub_brand}".strip() if tray_type else "Empty",
                     "tray_type": tray_type or "Empty",
                     "tray_info_idx": tray_info_idx,
                     "color_hex": f"#{color[:6]}" if color else "#FFFFFF",
+                    "tray_weight_g": tray_weight_g,
                     "remaining_pct": f"{remain}%" if remain >= 0 else "Unknown / RFID absent",
                     "k_factor": round(float(k_val), 4) if k_val else 0.0,
                     "cali_idx": cali_idx,
@@ -689,6 +914,33 @@ class BambuP1SClient:
                     "ledger_dried_at": ledger_entry.get("dried_at") if ledger_entry else None,
                 })
 
+        # External rear spool holder (vt_tray / tray index 254)
+        external_spool = None
+        vt = status.get("vt_tray")
+        if isinstance(vt, dict):
+            vt_type = vt.get("tray_type", "") or ""
+            vt_sub = vt.get("tray_sub_brands", "") or ""
+            vt_col = vt.get("tray_color", "") or ""
+            vt_rem = _safe_int(vt.get("remain"), -1)
+            vt_wt = float(_safe_int(vt.get("tray_weight"), 1000) or 1000)
+            ext_ledger = spool_ledger.get_slot("external", path=self.ledger_path) if spool_ledger else None
+            external_spool = {
+                "slot": "external",
+                "material": f"{vt_type} {vt_sub}".strip() if vt_type else (ext_ledger.get("material", "Empty") if ext_ledger else "Empty"),
+                "tray_type": vt_type or (ext_ledger.get("material", "Empty") if ext_ledger else "Empty"),
+                "tray_info_idx": vt.get("tray_info_idx", "") or "",
+                "color_hex": f"#{vt_col[:6]}" if vt_col else (ext_ledger.get("color_hex", "#FFFFFF") if ext_ledger else "#FFFFFF"),
+                "tray_weight_g": vt_wt,
+                "remaining_pct": f"{vt_rem}%" if vt_rem >= 0 else "Unknown / RFID absent",
+                "k_factor": round(float(vt.get("k", 0.0) or 0.0), 4),
+                "cali_idx": _safe_int(vt.get("cali_idx"), -1),
+                "k_calibrated": _safe_int(vt.get("cali_idx"), -1) >= 0,
+                "ledger_profile": ext_ledger.get("profile") if ext_ledger else None,
+                "ledger_status": ext_ledger.get("status", "loaded") if ext_ledger else None,
+                "ledger_remaining_g": ext_ledger.get("remaining_g") if ext_ledger else None,
+                "ledger_dried_at": ext_ledger.get("dried_at") if ext_ledger else None,
+            }
+
         hms_alerts = decode_hms_list(status.get("hms", []))
         warnings = []
         try:
@@ -696,7 +948,7 @@ class BambuP1SClient:
             if 1 <= hum_int <= 2 and any("PETG" in s["material"].upper() for s in trays):
                 warnings.append(
                     f"AMS humidity index is {hum_int}/5 ({humidity_grade}) with PETG loaded — "
-                    "dry spool at 65°C for 4-6h or recharge desiccant before printing."
+                    "dry spool at 65°C for 6-8h or recharge desiccant before printing."
                 )
         except (ValueError, TypeError):
             pass
@@ -704,10 +956,37 @@ class BambuP1SClient:
             warnings.append(f"HMS [{ha['severity']}] {ha['code']}: {ha['description']}")
 
         raw_nozzle_d = status.get("nozzle_diameter")
-        try:
-            nozzle_d_mm = round(float(raw_nozzle_d), 2) if raw_nozzle_d not in (None, "") else None
-        except (ValueError, TypeError):
-            nozzle_d_mm = None
+        nozzles_mm: list[float] = []
+        if isinstance(raw_nozzle_d, list):
+            for nd in raw_nozzle_d:
+                try:
+                    if nd not in (None, ""):
+                        nozzles_mm.append(round(float(nd), 2))
+                except (ValueError, TypeError):
+                    pass
+        elif raw_nozzle_d not in (None, ""):
+            try:
+                nozzles_mm.append(round(float(raw_nozzle_d), 2))
+            except (ValueError, TypeError):
+                pass
+        if not nozzles_mm:
+            dev_nozzles = (status.get("device") or {}).get("nozzle", {}).get("info", [])
+            if isinstance(dev_nozzles, list):
+                for ni in dev_nozzles:
+                    if isinstance(ni, dict) and ni.get("diameter") not in (None, ""):
+                        try:
+                            nozzles_mm.append(round(float(ni["diameter"]), 2))
+                        except (ValueError, TypeError):
+                            pass
+        nozzle_d_mm = nozzles_mm[0] if nozzles_mm else None
+
+        chamber_target_val = status.get("chamber_target_temper")
+        if chamber_target_val is None:
+            ctc_info = (status.get("device") or {}).get("ctc", {}).get("info", {})
+            if isinstance(ctc_info, dict):
+                chamber_target_val = ctc_info.get("temp", 0)
+            else:
+                chamber_target_val = 0
 
         spd_lvl = status.get("spd_lvl")
         try:
@@ -745,7 +1024,9 @@ class BambuP1SClient:
         ]
 
         summary = {
-            "printer": "Bambu Lab P1S",
+            "printer": self.printer_spec["display_name"],
+            "printer_key": self.printer_key,
+            "reachable": True,
             "firmware_version": printer_fw or "Unknown",
             "ams_firmware": ams_fw_list,
             "firmware_modules": firmware_modules,
@@ -761,6 +1042,7 @@ class BambuP1SClient:
             "speed_label": spd_label,
             "speed_magnitude": int(status.get("spd_mag", 100) or 100),
             "nozzle_diameter_mm": nozzle_d_mm,
+            "nozzles_mm": nozzles_mm,
             "nozzle_type": status.get("nozzle_type", "unknown"),
             "temperatures": {
                 "nozzle_actual": status.get("nozzle_temper", 0),
@@ -768,6 +1050,7 @@ class BambuP1SClient:
                 "bed_actual": bed_actual_val,
                 "bed_target": status.get("bed_target_temper", 0),
                 "chamber": status.get("chamber_temper", 0),
+                "chamber_target": chamber_target_val,
             },
             "bed_safe_to_remove": bed_safe,
             "fans": {
@@ -788,26 +1071,31 @@ class BambuP1SClient:
             "ams_unit_id": ams_unit_id,
             "ams_slots": trays,
             "ams_spools": trays,
+            "external_spool": external_spool,
             "warnings": warnings,
             "wifi_signal": status.get("wifi_signal", "N/A"),
         }
         return summary
 
     def list_sd_files(self, directory: str = "/") -> list[dict]:
-        """Lists files on the printer's MicroSD card via Implicit FTPS (port 990)."""
+        """Lists files on the printer's MicroSD card via Implicit FTPS (port 990) with parsed mtimes."""
+        clean_dir = _sanitize_sd_path(directory)
         ftps = self._get_ftps()
         results = []
         try:
-            ftps.cwd(directory)
+            ftps.cwd(clean_dir)
             lines = []
             ftps.retrlines("LIST", lines.append)
             for line in lines:
                 parts = line.split(maxsplit=8)
                 if len(parts) >= 9:
+                    mtime_ts = _parse_ftp_list_mtime(parts[5], parts[6], parts[7])
                     results.append({
                         "name": parts[8],
                         "is_dir": line.startswith("d"),
                         "size_bytes": int(parts[4]) if parts[4].isdigit() else 0,
+                        "mtime_raw": f"{parts[5]} {parts[6]} {parts[7]}",
+                        "mtime_ts": mtime_ts,
                     })
                 else:
                     results.append({"raw": line})
@@ -818,15 +1106,18 @@ class BambuP1SClient:
             except Exception:
                 pass
 
-    def upload_file_ftps(self, local_path, remote_filename=None):
-        """Uploads a .gcode.3mf or .3mf file directly to P1S SD Card root via Implicit FTPS (port 990)."""
+    def upload_file_ftps(self, local_path, remote_filename=None, confirmed_by_user: bool = False):
+        """Uploads a .gcode.3mf or .3mf file to P1S SD Card via Implicit FTPS (port 990, confirmation-gated)."""
+        if not confirmed_by_user:
+            raise PermissionError(
+                "SAFETY GATE: SD upload blocked unless confirmed_by_user=True."
+            )
         if not os.path.exists(local_path):
             raise FileNotFoundError(f"Local file not found: {local_path}")
 
         if remote_filename is None:
             remote_filename = os.path.basename(local_path)
-        if not remote_filename.startswith("/"):
-            remote_filename = f"/{remote_filename}"
+        remote_filename = _sanitize_sd_path(remote_filename)
 
         local_size = os.path.getsize(local_path)
         print(f"[*] Uploading {local_path} ({local_size:,} bytes) to P1S Implicit FTPS as {remote_filename}...")
@@ -846,19 +1137,19 @@ class BambuP1SClient:
 
         if remote_size is not None and int(remote_size) != local_size:
             raise IOError(f"FTPS size mismatch for {remote_filename}: local={local_size} vs remote={remote_size}")
-        print(f"[+] Successfully uploaded {remote_filename} ({local_size:,} bytes verified) to Bambu P1S SD card!")
+        verify_note = "size verified" if remote_size is not None else "size unverified (FTPS SIZE unsupported)"
+        print(f"[+] Successfully uploaded {remote_filename} ({local_size:,} bytes, {verify_note}) to Bambu P1S SD card!")
         return True
 
     def delete_sd_file(self, remote_filename: str, confirmed_by_user: bool = False) -> dict:
-        """Deletes a single printable file from P1S SD card via Implicit FTPS (confirmation-gated)."""
+        """Deletes a single printable .3mf/.gcode file from P1S SD card via Implicit FTPS (confirmation-gated)."""
         if not confirmed_by_user:
             raise PermissionError("SAFETY GATE: SD deletion blocked unless confirmed_by_user=True.")
-        if not remote_filename.startswith("/"):
-            remote_filename = f"/{remote_filename}"
+        clean_path = _sanitize_sd_path(remote_filename, require_printable=True)
         ftps = self._get_ftps()
         try:
-            ftps.delete(remote_filename)
-            return {"deleted": True, "path": remote_filename}
+            ftps.delete(clean_path)
+            return {"deleted": True, "path": clean_path}
         finally:
             try:
                 ftps.quit()
@@ -872,20 +1163,33 @@ class BambuP1SClient:
         dry_run: bool = True,
         confirmed_by_user: bool = False,
     ) -> dict:
-        """Lists or removes older .3mf/.gcode files from SD root while preserving system folders."""
-        entries = self.list_sd_files(directory)
+        """Lists or removes oldest .3mf/.gcode files from SD root (sorted oldest-first by FTP mtime)."""
+        clean_dir = _sanitize_sd_path(directory)
+        entries = self.list_sd_files(clean_dir)
         printable = [
             e for e in entries
             if not e.get("is_dir")
             and str(e.get("name", "")).lower().endswith((".3mf", ".gcode"))
         ]
-        to_remove = printable[:-keep_latest] if keep_latest > 0 and len(printable) > keep_latest else ([] if keep_latest > 0 else printable)
+        unparsed = [e["name"] for e in printable if e.get("mtime_ts") is None]
+        if unparsed and not dry_run:
+            raise RuntimeError(
+                f"SAFETY GATE: Refusing SD cleanup because FTP timestamps could not be parsed for {len(unparsed)} "
+                f"file(s) (e.g. {unparsed[:3]}). Delete specific files manually via sd-rm."
+            )
+        printable.sort(key=lambda e: (e.get("mtime_ts") if e.get("mtime_ts") is not None else -1.0, e.get("name", "")))
+        to_remove = (
+            printable[:-keep_latest]
+            if keep_latest > 0 and len(printable) > keep_latest
+            else ([] if keep_latest > 0 else printable)
+        )
         if dry_run:
             return {
                 "dry_run": True,
-                "directory": directory,
+                "directory": clean_dir,
                 "total_printable": len(printable),
                 "keep_latest": keep_latest,
+                "unparsed_timestamps": unparsed,
                 "candidates": [e["name"] for e in to_remove],
             }
         if not confirmed_by_user:
@@ -894,9 +1198,9 @@ class BambuP1SClient:
         failed = []
         ftps = self._get_ftps()
         try:
-            base = directory.rstrip("/")
+            base = clean_dir.rstrip("/")
             for e in to_remove:
-                rpath = f"{base}/{e['name']}" if base else f"/{e['name']}"
+                rpath = _sanitize_sd_path(f"{base}/{e['name']}" if base else f"/{e['name']}", require_printable=True)
                 try:
                     ftps.delete(rpath)
                     deleted.append(rpath)
@@ -911,7 +1215,6 @@ class BambuP1SClient:
 
     def _capture_p1s_tls_frame(self, timeout: float = 5.0) -> bytes | None:
         """Captures a single JPEG frame from the P1S proprietary TLS stream on port 6000."""
-        import socket
         import struct
 
         auth_pkt = (
@@ -926,40 +1229,110 @@ class BambuP1SClient:
         try:
             with socket.create_connection((self.ip, 6000), timeout=timeout) as raw_sock:
                 with ctx.wrap_socket(raw_sock, server_hostname=self.ip) as ssock:
-                    ssock.settimeout(timeout)
+                    deadline = time.time() + timeout
+                    ssock.settimeout(max(0.2, deadline - time.time()))
                     ssock.sendall(auth_pkt)
                     buf = b""
-                    deadline = time.time() + timeout
                     while time.time() < deadline:
-                        chunk = ssock.recv(4096)
+                        rem = deadline - time.time()
+                        if rem <= 0.0:
+                            break
+                        ssock.settimeout(max(0.2, rem))
+                        chunk = ssock.recv(8192)
                         if not chunk:
                             break
                         buf += chunk
                         while len(buf) >= 16:
                             payload_size = struct.unpack("<I", buf[:4])[0]
-                            if payload_size == 0 or payload_size > 5_000_000:
+                            if payload_size == 0:
+                                # Skip 16-byte heartbeat / empty frame header
+                                buf = buf[16:]
+                                continue
+                            if payload_size > 5_000_000:
                                 return None
                             total_len = 16 + payload_size
                             if len(buf) < total_len:
                                 break
                             frame_bytes = buf[16:total_len]
                             buf = buf[total_len:]
-                            if frame_bytes.startswith(b"\xff\xd8") and frame_bytes.endswith(b"\xff\xd9"):
-                                return frame_bytes
+                            if frame_bytes.startswith(b"\xff\xd8"):
+                                eoi = frame_bytes.rfind(b"\xff\xd9")
+                                if eoi >= 2:
+                                    return frame_bytes[: eoi + 2]
         except Exception:
             return None
         return None
 
+    def _capture_rtsps_frame(self, output_path: str, timeout: float = 8.0) -> dict:
+        """Captures a single JPEG frame from an X2D/X1C RTSPS chamber camera stream (never leaks credentials)."""
+        safe_url = f"rtsps://bblp:***@{self.ip}:{CAMERA_PORT}/streaming/live/1"
+        real_url = f"rtsps://bblp:{self.access_code}@{self.ip}:{CAMERA_PORT}/streaming/live/1"
+        try:
+            import cv2
+
+            prev_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+            cap = cv2.VideoCapture(real_url, cv2.CAP_FFMPEG)
+            try:
+                if cap.isOpened():
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        ok_enc, buf = cv2.imencode(".jpg", frame)
+                        if ok_enc:
+                            Path(output_path).write_bytes(buf.tobytes())
+                            h, w = frame.shape[:2]
+                            return {
+                                "success": True,
+                                "saved_to": output_path,
+                                "width": w,
+                                "height": h,
+                                "transport": "rtsps",
+                            }
+            finally:
+                cap.release()
+                if prev_opts is None:
+                    os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+                else:
+                    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = prev_opts
+        except Exception:
+            pass
+
+        try:
+            r = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-rtsp_transport", "tcp",
+                    "-i", real_url, "-frames:v", "1", "-q:v", "2", output_path,
+                ],
+                capture_output=True,
+                timeout=timeout,
+            )
+            if r.returncode == 0 and Path(output_path).exists() and Path(output_path).stat().st_size > 0:
+                return {"success": True, "saved_to": output_path, "width": None, "height": None, "transport": "rtsps_ffmpeg"}
+        except Exception:
+            pass
+
+        return {
+            "success": False,
+            "transport": "rtsps",
+            "error": (
+                f"Failed to capture JPEG frame from {self.printer_spec['display_name']} RTSPS stream "
+                f"({safe_url}). Verify printer power, LAN Mode, and camera availability."
+            ),
+        }
+
     def capture_camera_frame(self, output_path: str = None) -> dict:
-        """Captures a live JPEG frame from P1S port 6000 TLS stream, falling back to RTSP (322/554)."""
+        """Captures a live JPEG frame from P1S TLS (port 6000) or X2D RTSPS (port 322) camera stream."""
         if not output_path:
-            out_dir = Path(__file__).resolve().parent.parent / "output" / "renders"
+            out_dir = Path(__file__).resolve().parent.parent / "work" / "cam_checks"
             out_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(out_dir / f"p1s_camera_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
+            output_path = str(out_dir / f"{self.printer_key}_camera_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
 
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
-        jpeg_bytes = self._capture_p1s_tls_frame(timeout=5.0)
+        if self.printer_spec.get("camera_transport") == "rtsps":
+            return self._capture_rtsps_frame(output_path, timeout=8.0)
+
+        jpeg_bytes = self._capture_p1s_tls_frame(timeout=6.0)
         if jpeg_bytes:
             Path(output_path).write_bytes(jpeg_bytes)
             w, h = None, None
@@ -974,40 +1347,10 @@ class BambuP1SClient:
                 pass
             return {"success": True, "saved_to": output_path, "width": w, "height": h, "transport": "tls_6000"}
 
-        import cv2
-
-        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|tls_verify;0"
-        urls = [
-            f"rtsps://bblp:{self.access_code}@{self.ip}:{CAMERA_PORT}/streaming/live/1",
-            f"rtsps://bblp:{self.access_code}@{self.ip}:554/streaming/live/1",
-        ]
-        cap = None
-        for u in urls:
-            c = cv2.VideoCapture(u, cv2.CAP_FFMPEG)
-            if c.isOpened():
-                cap = c
-                break
-            c.release()
-
-        if cap is None:
-            return {
-                "success": False,
-                "error": f"Failed to open P1S camera stream on {self.ip} (TLS 6000 and RTSP {CAMERA_PORT}/554). Verify LAN/Developer Mode & camera.",
-            }
-
-        ret, frame = False, None
-        for _ in range(5):
-            ret, frame = cap.read()
-            if not ret:
-                time.sleep(0.1)
-        cap.release()
-
-        if not ret or frame is None:
-            return {"success": False, "error": "Could not read frame from P1S RTSP camera."}
-
-        cv2.imwrite(output_path, frame)
-        h, w = frame.shape[:2]
-        return {"success": True, "saved_to": output_path, "width": w, "height": h, "transport": "rtsp"}
+        return {
+            "success": False,
+            "error": f"Failed to capture JPEG frame from {self.printer_spec['display_name']} TLS camera stream on {self.ip}:6000. Verify printer power, LAN Mode, and camera connection.",
+        }
 
     def set_chamber_light(self, state: str) -> bool:
         """Turns P1S chamber LED 'on' or 'off'."""
@@ -1020,18 +1363,39 @@ class BambuP1SClient:
                 "led_mode": mode,
             }
         }
-        return self._publish_mqtt_command(payload)
+        sent = self._publish_mqtt_command(payload)
+        ack = getattr(self, "_last_cmd_ack", None)
+        err_code = ack.get("err_code") if isinstance(ack, dict) else None
+        if _is_mqtt_error(err_code):
+            print(f"[!] {self._format_mqtt_err(err_code)}", file=sys.stderr)
+            return False
+        return sent
 
-    def control_print(self, action: str) -> bool:
-        """Pauses, resumes, or stops the active print ('pause' | 'resume' | 'stop')."""
+    def control_print(self, action: str, confirmed_by_user: bool = False) -> bool:
+        """Pauses, resumes, or stops the active print ('pause' | 'resume' | 'stop').
+        SAFETY GATE: 'stop' and 'resume' strictly require confirmed_by_user=True."""
         act = action.lower().strip()
         if act not in ("pause", "resume", "stop"):
             raise ValueError("action must be 'pause', 'resume', or 'stop'")
+        if act in ("stop", "resume") and not confirmed_by_user:
+            raise PermissionError(
+                f"SAFETY GATE: control_print('{act}') blocked unless confirmed_by_user=True."
+            )
         payload = {"print": {"sequence_id": self._next_seq(), "command": act}}
-        return self._publish_mqtt_command(payload)
+        sent = self._publish_mqtt_command(payload)
+        ack = getattr(self, "_last_cmd_ack", None)
+        err_code = ack.get("err_code") if isinstance(ack, dict) else None
+        if _is_mqtt_error(err_code):
+            print(f"[!] {self._format_mqtt_err(err_code)}", file=sys.stderr)
+            return False
+        return sent
 
-    def set_speed(self, level_or_name) -> dict:
-        """Sets P1S print speed mode: silent(1), standard(2), sport(3), ludicrous(4)."""
+    def set_speed(self, level_or_name, confirmed_by_user: bool = False) -> dict:
+        """Sets P1S print speed mode: silent(1), standard(2), sport(3), ludicrous(4) (confirmation-gated)."""
+        if not confirmed_by_user:
+            raise PermissionError(
+                "SAFETY GATE: set_speed blocked unless confirmed_by_user=True."
+            )
         key = str(level_or_name).strip().lower()
         if key not in SPEED_NAME_TO_LEVEL:
             raise ValueError("Invalid speed mode. Expected silent|standard|sport|ludicrous or 1..4.")
@@ -1041,12 +1405,13 @@ class BambuP1SClient:
         sent = self._publish_mqtt_command(payload)
         ack = getattr(self, "_last_cmd_ack", None)
         err_code = ack.get("err_code") if isinstance(ack, dict) else None
+        has_err = _is_mqtt_error(err_code)
         return {
-            "sent": sent,
+            "sent": sent and not has_err,
             "level": lvl,
             "label": SPEED_LEVELS[lvl][1],
-            "err_code": err_code,
-            "error": self._format_mqtt_err(err_code) if err_code else None,
+            "err_code": err_code if has_err else None,
+            "error": self._format_mqtt_err(err_code) if has_err else None,
         }
 
     def unload_filament(self, confirmed_by_user: bool = False, wait_timeout_s: float = 0.0) -> dict:
@@ -1108,18 +1473,32 @@ class BambuP1SClient:
         bed_temp: int = 75,
         nozzle_temp: int = 0,
         exhaust_pct: int = None,
+        chamber_temp: int = None,
         confirmed_by_user: bool = False,
     ) -> dict:
-        """Sends bounded preheat/heat-soak G-code (M140/M104/M106 P3) over local MQTT."""
+        """Sends bounded preheat/heat-soak G-code (M140/M104/M141/M106 P3) over local MQTT."""
         if not confirmed_by_user:
             raise PermissionError("SAFETY GATE: preheat blocked unless confirmed_by_user=True.")
         bed_i = int(bed_temp)
         noz_i = int(nozzle_temp)
-        if not (0 <= bed_i <= 100):
-            raise ValueError("bed_temp must be between 0 and 100 °C on P1S.")
-        if not (0 <= noz_i <= 270):
-            raise ValueError("nozzle_temp must be between 0 and 270 °C.")
+        max_bed = int(self.printer_spec.get("max_bed_temp_c", 100))
+        max_noz = 300 if self.printer_key == "x2d" else 270
+        if not (0 <= bed_i <= max_bed):
+            raise ValueError(f"bed_temp must be between 0 and {max_bed} °C on {self.printer_spec['display_name']}.")
+        if not (0 <= noz_i <= max_noz):
+            raise ValueError(f"nozzle_temp must be between 0 and {max_noz} °C on {self.printer_spec['display_name']}.")
         lines = [f"M140 S{bed_i}", f"M104 S{noz_i}"]
+        ch_val = None
+        if chamber_temp is not None:
+            ch_val = int(chamber_temp)
+            max_ch = int(self.printer_spec.get("max_chamber_temp_c", 0))
+            if ch_val > 0 and not self.printer_spec.get("has_chamber_heater"):
+                raise ValueError(
+                    f"Active chamber heating is not supported on {self.printer_spec['display_name']} (requires Bambu Lab X2D)."
+                )
+            if not (0 <= ch_val <= max_ch):
+                raise ValueError(f"chamber_temp must be between 0 and {max_ch} °C on {self.printer_spec['display_name']}.")
+            lines.append(f"M141 S{ch_val}")
         if exhaust_pct is not None:
             pwm = int(round(max(0, min(100, int(exhaust_pct))) * 255 / 100))
             lines.append(f"M106 P3 S{pwm}")
@@ -1131,8 +1510,10 @@ class BambuP1SClient:
         err_code = ack.get("err_code") if isinstance(ack, dict) else None
         return {
             "sent": sent,
+            "printer": self.printer_key,
             "bed_temp": bed_i,
             "nozzle_temp": noz_i,
+            "chamber_temp": ch_val,
             "exhaust_pct": exhaust_pct,
             "gcode": gcode_str.strip(),
             "err_code": err_code,
@@ -1151,10 +1532,13 @@ class BambuP1SClient:
         vibration_cali: bool = False,
         use_ams: bool = True,
         ams_mapping: list[int] = None,
+        local_3mf_path: str = None,
+        force_skip_preflight: bool = False,
     ) -> bool:
         """
         Starts a print from the P1S SD card over MQTT.
-        SAFETY GATE: Raises PermissionError unless confirmed_by_user=True is explicitly supplied.
+        SAFETY GATE: Raises PermissionError unless confirmed_by_user=True, and enforces
+        preflight checks (nozzle/material/idle/drying) unless force_skip_preflight=True.
         """
         if not confirmed_by_user:
             raise PermissionError(
@@ -1162,8 +1546,26 @@ class BambuP1SClient:
                 "after verifying the PEI bed is clear and AMS spools match."
             )
 
-        if not filename_on_sd.startswith("/"):
-            filename_on_sd = f"/{filename_on_sd}"
+        filename_on_sd = _sanitize_sd_path(filename_on_sd)
+        eff_mapping = list(ams_mapping) if ams_mapping is not None else ([0] if use_ams else [254])
+
+        if not force_skip_preflight:
+            if local_3mf_path:
+                pf = self.preflight_check(local_3mf_path, ams_mapping=eff_mapping, plate_index=plate_index)
+                if not pf.get("passed"):
+                    raise RuntimeError(
+                        "SAFETY GATE: Preflight check failed before start_print: "
+                        + "; ".join(pf.get("blockers") or ["unknown blocker"])
+                    )
+            else:
+                summ = self.get_formatted_summary()
+                if not summ.get("reachable", True):
+                    raise RuntimeError("SAFETY GATE: Printer MQTT unreachable; refusing to start print.")
+                st = str(summ.get("state", "UNKNOWN")).upper()
+                if st not in ("IDLE", "FINISH", "FAILED"):
+                    raise RuntimeError(f"SAFETY GATE: Printer is currently busy (state={st}).")
+                if summ.get("ams_drying_active"):
+                    raise RuntimeError("SAFETY GATE: AMS drying is active; stop drying before starting a print.")
 
         if filename_on_sd.lower().endswith(".3mf"):
             payload = {
@@ -1179,7 +1581,7 @@ class BambuP1SClient:
                     "flow_cali": flow_cali,
                     "vibration_cali": vibration_cali,
                     "use_ams": use_ams,
-                    "ams_mapping": ams_mapping if ams_mapping is not None else [0],
+                    "ams_mapping": eff_mapping,
                 }
             }
         else:
@@ -1190,7 +1592,13 @@ class BambuP1SClient:
                     "param": filename_on_sd,
                 }
             }
-        return self._publish_mqtt_command(payload)
+        sent = self._publish_mqtt_command(payload)
+        ack = getattr(self, "_last_cmd_ack", None)
+        err_code = ack.get("err_code") if isinstance(ack, dict) else None
+        if _is_mqtt_error(err_code):
+            print(f"[!] {self._format_mqtt_err(err_code)}", file=sys.stderr)
+            return False
+        return sent
 
     def _build_drying_payload(
         self,
@@ -1225,11 +1633,16 @@ class BambuP1SClient:
         confirmed_by_user: bool = False,
         skip_precheck: bool = False,
         auto_unload: bool = False,
+        allow_ams_ht: bool = False,
         verify_after_sec: float = 2.0,
     ) -> dict:
         """
-        Starts filament drying on an AMS 2 Pro / AMS HT unit over local MQTT.
-        Requires LAN Only + Developer Mode and an external 24V AMS power adapter.
+        Starts filament drying on an AMS 2 Pro (<=65 °C) / AMS HT (<=85 °C) unit over local MQTT.
+        SAFETY GATES:
+        - Requires confirmed_by_user=True.
+        - Caps temperature at 65 °C unless allow_ams_ht=True.
+        - Refuses >50 °C drying if ANY slot in the target AMS unit contains PLA (Tg ~55-60 °C).
+        - Does NOT prematurely mark spools as dried in spool_ledger when starting the cycle.
         """
         if not confirmed_by_user:
             raise PermissionError(
@@ -1239,8 +1652,12 @@ class BambuP1SClient:
         temp_i = int(temp)
         cool_i = int(cooling_temp)
         hours_i = int(duration_hours)
-        if not (45 <= temp_i <= 85):
-            raise ValueError("temp must be between 45 and 85 °C (AMS 2 Pro max is 65 °C)")
+        max_temp_c = 85 if allow_ams_ht else 65
+        if not (45 <= temp_i <= max_temp_c):
+            raise ValueError(
+                f"temp must be between 45 and {max_temp_c} °C "
+                "(AMS 2 Pro hardware cap is 65 °C; pass allow_ams_ht=True only for AMS HT)"
+            )
         if not (30 <= cool_i <= temp_i):
             raise ValueError("cooling_temp must be between 30 °C and target temp")
         if not (1 <= hours_i <= 24):
@@ -1255,10 +1672,32 @@ class BambuP1SClient:
                 raise RuntimeError(
                     f"Cannot start AMS drying while printer state is '{gcode_state}'."
                 )
-            ams_data = st.get("ams", {})
-            ams_list = ams_data.get("ams", [])
+            ams_data = st.get("ams", {}) or {}
+            ams_list = ams_data.get("ams", []) or []
             if not ams_list:
                 raise RuntimeError("No AMS unit reported in printer telemetry.")
+
+            # PLA thermal-meltdown guard across all slots in target AMS unit (live MQTT + local ledger)
+            if temp_i > 50:
+                target_unit = next((u for u in ams_list if _safe_int(u.get("id"), 0) == int(ams_id)), ams_list[0])
+                pla_slots = []
+                for t in target_unit.get("tray", []) or []:
+                    t_idx = _safe_int(t.get("id"), -1)
+                    slot_num = int(ams_id) * 4 + t_idx + 1 if t_idx >= 0 else "?"
+                    mat_txt = f"{t.get('tray_type', '')} {t.get('tray_sub_brands', '')}".upper()
+                    if "PLA" in mat_txt:
+                        pla_slots.append(f"Slot {slot_num} ({mat_txt.strip()})")
+                    elif spool_ledger is not None and isinstance(slot_num, int) and 1 <= slot_num <= 4:
+                        le = spool_ledger.get_slot(slot_num, path=self.ledger_path)
+                        if le and le.get("status", "loaded") == "loaded" and "PLA" in str(le.get("material", "")).upper():
+                            pla_slots.append(f"Slot {slot_num} (Ledger: {le.get('name')})")
+                if pla_slots:
+                    raise RuntimeError(
+                        f"SAFETY GATE: Refusing {temp_i} °C drying in AMS {ams_id} because PLA is loaded in "
+                        f"{', '.join(pla_slots)} (PLA softens/welds above 50 °C!). "
+                        "Unload PLA spool(s) first or lower drying temperature to <=50 °C."
+                    )
+
             tray_now = str(ams_data.get("tray_now", "255"))
             if rotate_tray and tray_now != "255":
                 if auto_unload:
@@ -1287,26 +1726,23 @@ class BambuP1SClient:
         sent = self._publish_mqtt_command(payload)
         ack = getattr(self, "_last_cmd_ack", None)
         err_code = ack.get("err_code") if isinstance(ack, dict) else None
+        has_err = _is_mqtt_error(err_code)
         result = {
-            "sent": sent,
+            "sent": sent and not has_err,
             "verified_active": False,
             "dry_time_min": 0,
             "ams_temp": None,
-            "err_code": err_code,
-            "error": self._format_mqtt_err(err_code) if err_code else None,
+            "err_code": err_code if has_err else None,
+            "error": self._format_mqtt_err(err_code) if has_err else None,
+            "note": f"Run 'python scripts/spool_ledger.py mark-dried --temp {temp_i} --hours {hours_i}' after drying completes.",
             "payload": payload,
         }
-        if sent and not err_code and verify_after_sec > 0:
+        if sent and not has_err and verify_after_sec > 0:
             time.sleep(verify_after_sec)
             post = self.get_formatted_summary()
             result["dry_time_min"] = post.get("ams_dry_time_min", 0)
             result["ams_temp"] = post.get("ams_temp")
             result["verified_active"] = bool(post.get("ams_drying_active"))
-            if result["verified_active"] and spool_ledger is not None:
-                try:
-                    spool_ledger.mark_dried(temp_c=temp_i, hours=hours_i)
-                except Exception:
-                    pass
         return result
 
     @staticmethod
@@ -1398,13 +1834,23 @@ class BambuP1SClient:
         plate_index: int = 1,
     ) -> dict:
         """
-        Verifies P1S idle state, AMS material compatibility, humidity index (>=3 for hygroscopic materials),
-        and estimated remaining spool weight against a target .3mf/.gcode.3mf before starting a print.
+        Verifies P1S reachability, sliced archive, idle state, nozzle diameter, active drying,
+        AMS / external spool material compatibility, humidity index (>=3 for hygroscopic),
+        and estimated remaining spool weight against a target .gcode.3mf before starting a print.
         """
         plate_info = inspect_3mf_plate(path_to_3mf, plate_index=plate_index)
         summary = self.get_formatted_summary()
         blockers = []
         warnings = list(summary.get("warnings", []))
+
+        if not summary.get("reachable", True):
+            blockers.append("Printer MQTT unreachable — cannot verify hardware state.")
+
+        if not plate_info.get("sliced"):
+            blockers.append(
+                f"'{Path(path_to_3mf).name}' is NOT sliced (missing Metadata/slice_info.config); "
+                "slice via Bambu Studio before printing."
+            )
 
         state = str(summary.get("state", "UNKNOWN")).upper()
         if state not in ("IDLE", "FINISH", "FAILED"):
@@ -1424,6 +1870,9 @@ class BambuP1SClient:
         slot_by_idx = {
             (int(s["slot"]) - 1): s for s in ams_slots if str(s.get("slot")).isdigit()
         }
+        if summary.get("external_spool"):
+            slot_by_idx[254] = summary["external_spool"]
+
         req_filaments = plate_info.get("filaments", [])
         mapping = list(ams_mapping) if ams_mapping is not None else list(range(max(1, len(req_filaments))))
 
@@ -1434,7 +1883,7 @@ class BambuP1SClient:
             hum_int = None
 
         if summary.get("ams_drying_active"):
-            warnings.append(
+            blockers.append(
                 f"AMS drying is currently ACTIVE ({summary.get('ams_dry_time_min')} min left @ "
                 f"{summary.get('ams_temp')}°C) — stop drying before starting a print."
             )
@@ -1443,10 +1892,17 @@ class BambuP1SClient:
         for idx, fil in enumerate(req_filaments):
             req_type = str(fil.get("type", "")).upper()
             req_g = float(fil.get("used_g", 0.0))
-            slot_idx = mapping[idx] if idx < len(mapping) else 0
+            if req_g <= 0.0:
+                continue
+            ext_idx = (int(fil["id"]) - 1) if fil.get("id") and int(fil["id"]) >= 1 else idx
+            if ext_idx >= len(mapping):
+                blockers.append(f"ams_mapping (len={len(mapping)}) does not cover extruder #{ext_idx + 1} ({req_type}).")
+                continue
+            slot_idx = int(mapping[ext_idx])
+            slot_label = "External Spool (254)" if slot_idx == 254 else f"AMS Slot {slot_idx + 1}"
             slot = slot_by_idx.get(slot_idx)
             if not slot:
-                blockers.append(f"Required filament #{idx + 1} ({req_type}) mapped to missing AMS slot {slot_idx + 1}.")
+                blockers.append(f"Required filament #{ext_idx + 1} ({req_type}) mapped to missing {slot_label}.")
                 continue
 
             loaded_mat = str(slot.get("material", "")).upper()
@@ -1454,44 +1910,44 @@ class BambuP1SClient:
             if loaded_type == "EMPTY" or loaded_mat == "EMPTY":
                 if slot.get("ledger_status") in ("unloaded", "staged", "reserve") and slot.get("ledger_profile"):
                     blockers.append(
-                        f"AMS Slot {slot_idx + 1} is physically empty — load your staged spool "
+                        f"{slot_label} is physically empty — load your staged spool "
                         f"({slot.get('ledger_profile')}, {slot.get('ledger_remaining_g')} g) first!"
                     )
                 else:
-                    blockers.append(f"AMS Slot {slot_idx + 1} is empty (need {req_type}).")
+                    blockers.append(f"{slot_label} is empty (need {req_type}).")
                 continue
 
-            req_base = req_type.split("-")[0].split()[0] if req_type else ""
-            if req_base and req_base not in loaded_mat and req_base not in loaded_type:
+            if not _material_family_match(req_type, loaded_mat, loaded_type):
                 blockers.append(
-                    f"AMS Slot {slot_idx + 1} material mismatch: loaded '{slot.get('material')}', "
+                    f"{slot_label} material mismatch: loaded '{slot.get('material')}', "
                     f"project requires '{fil.get('type')}'."
                 )
 
-            if any(h in req_type for h in hygroscopic_types) and hum_int is not None and hum_int <= 2:
+            if slot_idx != 254 and any(h in req_type for h in hygroscopic_types) and hum_int is not None and hum_int <= 2:
                 blockers.append(
                     f"AMS humidity too high (Index {hum_int}/5, {summary.get('ams_humidity_grade')}) "
                     f"for hygroscopic material '{fil.get('type')}'."
                 )
 
             rem_str = str(slot.get("remaining_pct", ""))
+            tray_wt = float(slot.get("tray_weight_g", 1000.0) or 1000.0)
             if rem_str.endswith("%") and rem_str[:-1].isdigit() and req_g > 0:
-                rem_g = int(rem_str[:-1]) * 10.0
+                rem_g = int(rem_str[:-1]) * tray_wt / 100.0
                 if rem_g < req_g * 1.10:
                     warnings.append(
-                        f"AMS Slot {slot_idx + 1} has ~{rem_g:.0f} g remaining ({rem_str}), "
+                        f"{slot_label} has ~{rem_g:.0f} g remaining ({rem_str} of {tray_wt:.0f} g), "
                         f"while job needs {req_g:.1f} g (+10% safety margin)."
                     )
             elif req_g > 0 and slot.get("ledger_remaining_g") is not None:
                 rem_g = float(slot["ledger_remaining_g"])
                 if rem_g < req_g:
                     blockers.append(
-                        f"Local Spool Ledger: AMS Slot {slot_idx + 1} ({slot.get('ledger_profile')}) has only "
+                        f"Local Spool Ledger: {slot_label} ({slot.get('ledger_profile')}) has only "
                         f"{rem_g:.1f} g left, while job requires {req_g:.1f} g!"
                     )
                 elif rem_g < req_g * 1.10:
                     warnings.append(
-                        f"Local Spool Ledger: AMS Slot {slot_idx + 1} has {rem_g:.1f} g remaining, "
+                        f"Local Spool Ledger: {slot_label} has {rem_g:.1f} g remaining, "
                         f"tight for {req_g:.1f} g job (+10% safety margin)."
                     )
 
@@ -1529,41 +1985,73 @@ class BambuP1SClient:
         """
         Polls P1S telemetry during an active print, logging progress/layers, alerting on M400 PAUSE,
         HMS errors, optional local offline spaghetti/detachment detection, auto-deducting used
-        filament in spool_ledger on FINISH/FAILED, logging print history, and waiting until
-        Textured PEI cools < wait_cool_below.
+        filament in spool_ledger on FINISH/FAILED (only if an active print was observed),
+        logging print history, and waiting until Textured PEI cools < wait_cool_below.
         """
         start_ts = time.time()
         seen_hms = set()
         last_state = None
+        saw_active_print = False
+        peak_progress_pct = 0
         first_layer_snapped = False
         first_layer_path = None
         last_snap_pct = -1
         prev_watch_frame = None
+        rolling_frames: list[Path] = []
+        max_rolling_frames = 10
         consec_spaghetti = 0
         max_spaghetti_score = 0.0
         deduction_results = []
         history_recorded = False
         events = []
-        watch_dir = Path(__file__).resolve().parent.parent / "output" / "renders" / "watch"
+        watch_dir = Path(__file__).resolve().parent.parent / "work" / "watch_frames"
+        watch_dir.mkdir(parents=True, exist_ok=True)
+        if spaghetti_auto_pause and not spaghetti_model and not os.getenv("SPAGHETTI_ONNX_MODEL", "").strip():
+            print(
+                "[!] WARNING: --spaghetti-auto-pause enabled with heuristic OpenCV backend (no ONNX model); "
+                "consider alert-only mode until validated on your lighting."
+            )
+        if spaghetti_watch and self.printer_spec.get("has_onboard_ai_cam"):
+            print(
+                f"[*] Note: {self.printer_spec['display_name']} includes native onboard NPU AI spaghetti detection "
+                "(running local vision guard alongside onboard AI)."
+            )
         print(
-            f"[*] Watching Bambu Lab P1S (interval={interval_s}s, cool_target<{wait_cool_below}°C, "
+            f"[*] Watching {self.printer_spec['display_name']} (interval={interval_s}s, cool_target<{wait_cool_below}°C, "
             f"spaghetti_watch={'ON' if spaghetti_watch else 'OFF'})..."
         )
+
+        def _register_rolling_frame(frame_path: str):
+            p = Path(frame_path)
+            rolling_frames.append(p)
+            while len(rolling_frames) > max_rolling_frames:
+                old = rolling_frames.pop(0)
+                if str(old) != str(first_layer_path) and str(old) != str(prev_watch_frame):
+                    try:
+                        old.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         def _finalize_job_accounting(final_st: str, final_pct: int, task_name: str):
             nonlocal deduction_results, history_recorded
             if history_recorded:
                 return
+            if not saw_active_print:
+                print(f"    [*] Printer was already in '{final_st}' when watch started — skipping auto-deduct to avoid double-counting.")
+                history_recorded = True
+                return
             history_recorded = True
+            eff_pct = 100 if final_st == "FINISH" else max(peak_progress_pct, final_pct)
             used_total_g = 0.0
             if auto_deduct and job_3mf and spool_ledger is not None:
                 try:
-                    scale = 1.0 if final_st == "FINISH" else max(0.05, float(final_pct) / 100.0)
+                    scale = 1.0 if final_st == "FINISH" else max(0.05, float(eff_pct) / 100.0)
                     deduction_results = spool_ledger.deduct_from_3mf(
                         job_3mf,
                         ams_mapping=ams_mapping,
                         plate_index=plate_index,
                         scale_factor=scale,
+                        path=self.ledger_path,
                     )
                     used_total_g = round(sum(float(r.get("used_g", 0.0)) for r in deduction_results), 2)
                     print(f"    [+] Spool Ledger auto-deducted {used_total_g:.1f} g ({final_st}, scale={scale:.2f})")
@@ -1574,7 +2062,7 @@ class BambuP1SClient:
                     spool_ledger.record_print_job(
                         job_name=Path(job_3mf).name if job_3mf else str(task_name or "unknown"),
                         status=final_st,
-                        progress_pct=final_pct if final_st != "FINISH" else 100,
+                        progress_pct=eff_pct,
                         duration_min=(time.time() - start_ts) / 60.0,
                         used_g=used_total_g,
                         hms_codes=sorted(seen_hms),
@@ -1589,9 +2077,23 @@ class BambuP1SClient:
                 print("[*] Watch time limit reached.")
                 break
 
-            summ = self.get_formatted_summary()
+            try:
+                summ = self.get_formatted_summary()
+            except Exception as exc:
+                print(f"[{time.strftime('%H:%M:%S')}] [!] Transient telemetry error: {exc}; retrying...")
+                time.sleep(max(2.0, float(interval_s)))
+                continue
+
+            if not summ.get("reachable", True):
+                print(f"[{time.strftime('%H:%M:%S')}] [!] Printer MQTT temporarily unreachable; retrying...")
+                time.sleep(max(2.0, float(interval_s)))
+                continue
+
             st = str(summ.get("state", "UNKNOWN")).upper()
             pct = int(summ.get("progress_percent", 0) or 0)
+            if st in ("RUNNING", "PREPARE", "PAUSE"):
+                saw_active_print = True
+                peak_progress_pct = max(peak_progress_pct, pct)
             rem = summ.get("remaining_time_minutes", 0)
             layer = summ.get("layer_num", 0)
             tot_l = summ.get("total_layer_num", 0)
@@ -1631,11 +2133,13 @@ class BambuP1SClient:
                     events.append({"ts": ts_str, "event": f"snapshot_{pct}pct", "detail": cap})
                     if cap.get("success"):
                         captured_now = snap_p
+                        _register_rolling_frame(snap_p)
                 elif spaghetti_watch and captured_now is None and layer >= 2:
                     snap_p = str(watch_dir / f"guard_L{layer}_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
                     cap = self.capture_camera_frame(snap_p)
                     if cap.get("success"):
                         captured_now = snap_p
+                        _register_rolling_frame(snap_p)
 
                 if spaghetti_watch and captured_now:
                     try:
@@ -1659,7 +2163,8 @@ class BambuP1SClient:
                             if notify:
                                 send_notification("P1S Print Anomaly Alert", msg)
                             if spaghetti_auto_pause and consec_spaghetti >= 2:
-                                ok_p = self.control_print("pause")
+                                ok_p = self.control_print("pause", confirmed_by_user=True)
+                                consec_spaghetti = 0
                                 p_msg = f"Auto-paused print after 2 consecutive high-anomaly frames (pause_sent={ok_p})."
                                 print(f"    [!] {p_msg}")
                                 events.append({"ts": ts_str, "event": "spaghetti_auto_pause", "detail": p_msg})
@@ -1686,7 +2191,7 @@ class BambuP1SClient:
                         send_notification(f"P1S Print {st}", msg)
                     if st == "FINISH" and wait_cool_below > 0:
                         try:
-                            if float(bed) < wait_cool_below:
+                            if bed is not None and float(bed) < wait_cool_below:
                                 cool_msg = f"Textured PEI cooled to {bed}°C (< {wait_cool_below}°C) — safe to detach PETG part."
                                 print(f"    [+] {cool_msg}")
                                 events.append({"ts": ts_str, "event": "bed_cooled", "detail": cool_msg})
@@ -1703,7 +2208,7 @@ class BambuP1SClient:
                 last_state = st
             elif st == "FINISH" and wait_cool_below > 0:
                 try:
-                    if float(bed) < wait_cool_below:
+                    if bed is not None and float(bed) < wait_cool_below:
                         cool_msg = f"Textured PEI cooled to {bed}°C (< {wait_cool_below}°C) — safe to detach PETG part."
                         print(f"    [+] {cool_msg}")
                         events.append({"ts": ts_str, "event": "bed_cooled", "detail": cool_msg})
@@ -1745,7 +2250,8 @@ def main():
     parser.add_argument("--slot", type=int, choices=[1, 2, 3, 4], default=1, help="1-based AMS slot for 'load'")
     parser.add_argument("--bed-temp", type=int, default=75, help="Target bed temp °C for 'preheat'")
     parser.add_argument("--nozzle-temp", type=int, default=0, help="Target nozzle temp °C for 'preheat' / 'load'")
-    parser.add_argument("--exhaust-pct", type=int, default=None, help="Chamber exhaust fan % for 'preheat'")
+    parser.add_argument("--chamber-temp", type=int, default=None, help="Active chamber temp °C for 'preheat' (X2D only, 0-65)")
+    parser.add_argument("--exhaust-pct", type=int, default=None, help="Chamber exhaust fan %% for 'preheat'")
     parser.add_argument("--wait-unload", type=float, default=0.0, help="Seconds to wait for unload verification")
     parser.add_argument("--ams-mapping", default="0", help="Comma-separated 0-based AMS slot indices (e.g. 0,1)")
     parser.add_argument("--no-bed-leveling", action="store_true", help="Disable ABL on 'start-print' (for rapid repeat prints)")
@@ -1763,6 +2269,9 @@ def main():
     parser.add_argument("--no-rotate", action="store_true", help="Disable spool rotation during drying")
     parser.add_argument("--auto-unload", action="store_true", help="Auto-unload active filament before drying with rotation")
     parser.add_argument("--skip-precheck", action="store_true", help="Skip pre-dry printer state & tray_now check")
+    parser.add_argument("--allow-ams-ht", action="store_true", help="Allow >65 °C drying temperatures (AMS HT only; AMS 2 Pro max is 65 °C)")
+    parser.add_argument("--local-3mf", default=None, help="Optional local .gcode.3mf path to preflight-verify before 'start-print'")
+    parser.add_argument("--force-skip-preflight", action="store_true", help="Skip preflight checks on 'start-print' (unsafe)")
     parser.add_argument("--interval", type=float, default=30.0, help="Polling interval in seconds for 'watch'")
     parser.add_argument("--wait-cool-below", type=float, default=40.0, help="Wait until bed cools below °C after FINISH (0 to disable)")
     parser.add_argument("--snapshot-first-layer", action="store_true", help="Capture camera frame on Layer 1 during 'watch'")
@@ -1776,6 +2285,7 @@ def main():
     parser.add_argument("--spaghetti-model", default=None, help="Optional local ONNX spaghetti model path (overrides SPAGHETTI_ONNX_MODEL)")
     parser.add_argument("--prev-frame", default=None, help="Optional previous camera frame for 'check-frame' delta comparison")
     parser.add_argument("--confirm-user-approved", action="store_true", help="Explicit confirmation flag required for physical/destructive commands")
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer profile (defaults to DEFAULT_PRINTER or p1s)")
     parser.add_argument("--ip", default=None, help="Override Printer IP address")
     args = parser.parse_args()
 
@@ -1800,28 +2310,44 @@ def main():
         print(json.dumps(vis, indent=2, ensure_ascii=False))
         sys.exit(2 if vis.get("suspected_failure") else 0)
 
-    client = BambuP1SClient(ip=args.ip)
+    client = BambuP1SClient(ip=args.ip, printer=args.printer)
 
     if args.command == "status":
         summ = client.get_formatted_summary()
-        print("\n=== BAMBU LAB P1S TELEMETRY ===")
+        print(f"\n=== {summ.get('printer', 'Bambu Lab P1S').upper()} TELEMETRY ===")
         fw_str = summ.get("firmware_version", "Unknown")
         ams_fw = ", ".join(summ.get("ams_firmware") or [])
         print(f"Firmware:      {fw_str}" + (f" | {ams_fw}" if ams_fw else ""))
         print(f"Status:        {summ['state']} ({summ.get('stage_name')}) | Speed: {summ.get('speed_label')}")
         print(f"Task:          {summ['current_task']}")
         print(f"Progress:      {summ['progress_percent']}% | Layer {summ.get('layer_num', 0)}/{summ.get('total_layer_num', 0)} (Remaining: {summ['remaining_time_minutes']} min)")
-        noz_info = f"{summ['nozzle_diameter_mm']}mm ({summ['nozzle_type']})" if summ.get("nozzle_diameter_mm") else "N/A"
+        nozzles_list = summ.get("nozzles_mm") or []
+        if len(nozzles_list) > 1:
+            noz_info = f"Dual {' / '.join(f'{n}mm' for n in nozzles_list)} ({summ['nozzle_type']})"
+        elif summ.get("nozzle_diameter_mm"):
+            noz_info = f"{summ['nozzle_diameter_mm']}mm ({summ['nozzle_type']})"
+        else:
+            noz_info = "N/A"
         print(f"Nozzle:        {noz_info} | Temp: {summ['temperatures']['nozzle_actual']}°C (Target: {summ['temperatures']['nozzle_target']}°C)")
         bed_badge = " [SAFE TO REMOVE <40°C]" if summ.get("bed_safe_to_remove") else ""
         print(f"Bed Temp:      {summ['temperatures']['bed_actual']}°C (Target: {summ['temperatures']['bed_target']}°C){bed_badge}")
-        print(f"Chamber Temp:  {summ['temperatures']['chamber']}°C | WiFi: {summ['wifi_signal']}")
+        ch_tgt = summ["temperatures"].get("chamber_target")
+        ch_tgt_str = f" (Target: {ch_tgt}°C)" if ch_tgt not in (None, 0, "0") else ""
+        print(f"Chamber Temp:  {summ['temperatures']['chamber']}°C{ch_tgt_str} | WiFi: {summ['wifi_signal']}")
         print(
             f"AMS Temp/Hum:  {summ['ams_temp']}°C / Index {summ['ams_humidity']}/5 "
             f"({summ['ams_humidity_grade']}, RH: {summ['ams_humidity_rh_pct']})"
         )
         dry_str = f"ACTIVE ({summ['ams_dry_time_min']} min left)" if summ.get("ams_drying_active") else "Idle"
-        tray_str = "Unloaded (255)" if summ.get("ams_tray_now") == "255" else f"Slot {int(summ['ams_tray_now']) + 1 if str(summ.get('ams_tray_now')).isdigit() else summ.get('ams_tray_now')}"
+        tn_raw = str(summ.get("ams_tray_now", "255"))
+        if tn_raw == "255":
+            tray_str = "Unloaded (255)"
+        elif tn_raw == "254":
+            tray_str = "External Spool (254)"
+        elif tn_raw.isdigit():
+            tray_str = f"Slot {int(tn_raw) + 1}"
+        else:
+            tray_str = tn_raw
         print(f"AMS Drying:    {dry_str} | Extruder Tray: {tray_str}")
         print("\n--- AMS Filament Slots ---")
         for s in summ["ams_slots"]:
@@ -1871,7 +2397,7 @@ def main():
         if not args.file:
             print("[!] Specify --file path", file=sys.stderr)
             sys.exit(1)
-        client.upload_file_ftps(args.file)
+        client.upload_file_ftps(args.file, confirmed_by_user=args.confirm_user_approved)
 
     elif args.command == "camera":
         res = client.capture_camera_frame(args.out)
@@ -1889,7 +2415,7 @@ def main():
         if not args.action:
             print("[!] Specify --action pause|resume|stop", file=sys.stderr)
             sys.exit(1)
-        ok = client.control_print(args.action)
+        ok = client.control_print(args.action, confirmed_by_user=args.confirm_user_approved)
         print(f"[+] Print control '{args.action}': {'OK' if ok else 'FAILED'}")
         if not ok:
             sys.exit(1)
@@ -1898,7 +2424,7 @@ def main():
         if not args.speed:
             print("[!] Specify --speed silent|standard|sport|ludicrous", file=sys.stderr)
             sys.exit(1)
-        res = client.set_speed(args.speed)
+        res = client.set_speed(args.speed, confirmed_by_user=args.confirm_user_approved)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if not res.get("sent") or res.get("err_code"):
             sys.exit(1)
@@ -1924,6 +2450,7 @@ def main():
             bed_temp=args.bed_temp,
             nozzle_temp=args.nozzle_temp,
             exhaust_pct=args.exhaust_pct,
+            chamber_temp=args.chamber_temp,
             confirmed_by_user=args.confirm_user_approved,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -1944,6 +2471,8 @@ def main():
             bed_leveling=not args.no_bed_leveling,
             use_ams=not args.external_spool,
             ams_mapping=mapping,
+            local_3mf_path=args.local_3mf,
+            force_skip_preflight=args.force_skip_preflight,
         )
         print(f"[+] Start print '{args.file}' (plate={args.plate}, ABL={not args.no_bed_leveling}, timelapse={args.timelapse}): {'SENT' if ok else 'FAILED'}")
         if not ok:
@@ -1963,6 +2492,7 @@ def main():
             confirmed_by_user=args.confirm_user_approved,
             skip_precheck=args.skip_precheck,
             auto_unload=args.auto_unload,
+            allow_ams_ht=args.allow_ams_ht,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         if not res.get("sent") or res.get("err_code"):

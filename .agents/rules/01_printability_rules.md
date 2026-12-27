@@ -13,7 +13,7 @@ All 3D models created or modified in this workspace MUST satisfy `scripts/dfm_va
 
 2. **Hollow Cavity & Boolean Safety (`Keep-Out Cavity Subtracted Last`)**:
    - **NEVER** union solid primitives (`Cone`/`Cylinder`/`Box` starting at $R = 0$) onto an already-hollow cup, tube, or enclosure; subtract the internal cavity core **LAST** (`finalize_hollow_part`).
-   - **NEVER** run `Voxel Remesh` on hollow containers, snap-fits, or screw threads; use `blender_mesh_tools.py surgical-heal` (`MANIFOLD` boolean solver) instead.
+   - **NEVER** run `Voxel Remesh` on hollow containers, snap-fits, or screw threads; use `blender_mesh_tools.py surgical-heal` (`manifold3d` / Blender `MANIFOLD` boolean solver) instead.
    - Enclosed cavities must use `<= 45°` conical/teardrop roofs (no flat ceilings `> 15 mm`), `Teardrop` profiles for horizontal holes `Ø > 6 mm`, and `support_on_build_plate_only = "1"`.
 
 3. **Wall Multiples (`0.42 / 0.62 mm`) & Bed Grounding (`Z = 0`)**:
