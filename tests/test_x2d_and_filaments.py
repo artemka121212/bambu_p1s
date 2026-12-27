@@ -153,13 +153,13 @@ def test_elegoo_and_deeplee_profiles_and_decision_engine():
 # ---------------------------------------------------------------------------
 
 def test_x2d_client_credentials_preheat_dual_nozzle_summary_and_rtsps_redaction(monkeypatch, tmp_path):
-    monkeypatch.setenv("BAMBU_X2D_IP", "192.168.1.99")
+    monkeypatch.setenv("BAMBU_X2D_IP", "192.0.2.99")
     monkeypatch.setenv("BAMBU_X2D_SERIAL", "X2DTESTSERIAL99")
     monkeypatch.setenv("BAMBU_X2D_ACCESS_CODE", "SECRET99")
 
     cli = bambu_p1s_client.BambuP1SClient(printer="x2d")
     assert cli.printer_key == "x2d"
-    assert cli.ip == "192.168.1.99"
+    assert cli.ip == "192.0.2.99"
     assert cli.serial == "X2DTESTSERIAL99"
     assert cli.ledger_path.name == "spools_x2d.json"
 

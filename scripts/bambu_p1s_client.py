@@ -669,7 +669,7 @@ class BambuP1SClient:
             raise ValueError(
                 f"Missing {self.printer_spec['display_name']} credentials "
                 f"({prefix}_IP, {prefix}_SERIAL, {prefix}_ACCESS_CODE). "
-                "Configure them in d:\\AI\\3d\\.env (see .env.example)."
+                "Configure them in .env (see .env.example)."
             )
 
     def _next_seq(self) -> str:
