@@ -2,6 +2,18 @@
 
 Autonomous CAD (`build123d`), cavity-safe `manifold3d` / Blender 5.2 mesh processing, DFM cavity validation, 2D/6-view visual QA, and CLI-verified Bambu Studio `2.9.2` (plus optional OrcaSlicer `2.5+`) slicing pipeline for **Bambu Lab P1S**.
 
+## First-Run Setup & Dependency Check (Codex, Claude Code, Cursor, Antigravity)
+
+Whenever a user clones this repo, asks you to install/set it up, or hits a missing tool/module:
+
+1. **Run the zero-dependency doctor immediately:** `python scripts/setup_doctor.py --json` (works on bare system Python 3.11+ before `.venv` exists).
+2. **Report what is ready vs. missing in a short checklist:**
+   - **Required:** Python `3.11+` + isolated `.venv` (`requirements.txt`), **Git**, **Bambu Studio `2.9.2+`**, and **Blender `5.2+`**.
+   - **Optional recommendations:** **OrcaSlicer `2.5+`** (`--slicer orca --z-contouring`) and optional IDE/MCP plugins (**Context7 MCP**, **Blender MCP**, or an editor STL/STEP viewer).
+3. **Immediately offer to install everything missing right away:**
+   - Once the user confirms, run `python scripts/setup_doctor.py --install-python-env` (creates `.venv`, installs `requirements.txt`, verifies `pip check`, and writes detected tool paths into `.env`) and, if desktop apps are missing, `python scripts/setup_doctor.py --install-missing-apps --confirm-install` (Windows `winget` / macOS `brew`) or provide the Linux install command.
+   - Verify the installation with `.venv/Scripts/python.exe -m pytest -v` (`.venv/bin/python -m pytest -v` on macOS/Linux).
+
 ## Core Workflow & Safety Principles
 
 1. **Visual Gate First**: Whenever a task includes ornaments, lettering, logos, or complex hollow geometry, render a 2D preview or axial cross-section (`python scripts/render_2d_blueprint.py ...`) and obtain user approval before 3D modeling or slicing.

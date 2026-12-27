@@ -50,25 +50,28 @@ Prompt / Spec / Photo
 
 ## Quick Start
 
-### Prerequisites
-- **Python 3.11+**
-- **Bambu Studio `2.9.2+`** (required for `.3mf` packaging & headless CLI `--slice 0`; optional **OrcaSlicer `2.5+`**)
-- **Blender `5.2+`** (required for 6-view QA rendering & Blender mesh fallback)
+### Option A — 1-Prompt Setup with Any AI Coding Agent (Claude Code, Codex, Cursor, Antigravity)
 
-### Setup & Usage
+Clone the repository, open it in **Claude Code**, **OpenAI Codex**, **Cursor**, or **Antigravity**, and tell the agent:
 
-1. Create an isolated virtual environment and install dependencies:
+> *"Set up this Bambu P1S 3D agent on my computer."*
+
+The agent automatically reads [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md), runs [`scripts/setup_doctor.py`](scripts/setup_doctor.py) (zero dependencies), checks your PC for **Python 3.11+ / `.venv`**, **Git**, **Bambu Studio `2.9.2+`**, **Blender `5.2+`**, optional **OrcaSlicer `2.5+`**, and optional MCP plugins (**Context7**, **Blender MCP**), and immediately offers to install any missing tools and verify the setup with `pytest`.
+
+### Option B — Manual Setup
 
 ```bash
-python -m venv .venv
-# Windows PowerShell:
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-# macOS / Linux:
-# .venv/bin/python -m pip install -r requirements.txt
+# 1. Check prerequisites (Python 3.11+, Git, Bambu Studio, Blender, optional OrcaSlicer & plugins)
+python scripts/setup_doctor.py
+
+# 2. Auto-create .venv, install requirements.txt, check deps, and auto-detect tool paths into .env
+python scripts/setup_doctor.py --install-python-env
+
+# (Optional: install missing desktop apps via winget/brew after reviewing the checklist)
+python scripts/setup_doctor.py --install-missing-apps --confirm-install
 ```
 
-2. If Bambu Studio, Blender, or OrcaSlicer live in non-default locations, copy `.env.example` to `.env` and set `BLENDER_EXE` / `BAMBU_STUDIO_EXE` / `ORCA_SLICER_EXE`.
-3. Run the P1S pipeline from the repository root:
+### Run the P1S Pipeline
 
 ```bash
 # 1. DFM & cavity audit on the reference parametric bracket
@@ -97,7 +100,7 @@ pytest -v
 | Path | Contents |
 | :--- | :--- |
 | `.agents/` | Agent definitions (`cad_engineer`, `blender_sculptor`, `visual_inspector`, `print_slicer`), P1S printability/hardware rules, and workflow skills |
-| `scripts/` | Parametric CAD & assemblies (`cad_core`, `assembly_core`, `calibration_suite`, `relief_generator`, `reverse_engineer`, `cylinder_projector`), DFM validator, `manifold3d`/Blender 5.2 healing & QA renderer, Bambu Studio `2.9.2` project builder, and G-code inspector/post-processor |
+| `scripts/` | Setup doctor (`setup_doctor`), parametric CAD & assemblies (`cad_core`, `assembly_core`, `calibration_suite`, `relief_generator`, `reverse_engineer`, `cylinder_projector`), DFM validator, `manifold3d`/Blender 5.2 healing & QA renderer, Bambu Studio `2.9.2` project builder, and G-code inspector/post-processor |
 | `profiles/` | Calibrated P1S filament presets (`petg_rapid_black_bs29_v2.json`, `deeplee_petg_rapid.json`, `deeplee_petg_rapid_white.json`, `black_petg_hf_calibrated.json`, `deeplee_pla_plus_rapid.json`, `elegoo_pla_matte.json`, `elegoo_petg_pro.json`, `elegoo_asa_abs.json`, `elegoo_tpu_95a.json`), `DEEPLEE_ELEGOO_GUIDE.md`, and BS `02.09.02.65` P1S base schema |
 | `deeplee_rapid_black_petg/` | Bilingual 4-nozzle (`0.2 / 0.4 / 0.6 / 0.8 mm`) calibration reference for DeepLee / ELEGOO Rapid PETG Black |
 | `models/` | Reference parametric sample (`demo_p1s_mounting_bracket.{step,stl,3mf}`) |

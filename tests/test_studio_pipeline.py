@@ -30,6 +30,7 @@ import dfm_validator
 import gcode_inspector
 import gcode_postprocess
 import project_manager
+import setup_doctor
 import slicer_decision_engine
 
 
@@ -145,6 +146,30 @@ def test_project_manager_slug_validation_and_scaffold(tmp_path, monkeypatch):
         assert (proj_dir / sub).is_dir()
     src_text = (proj_dir / "src" / "generator.py").read_text(encoding="utf-8")
     assert "2.10" in src_text
+
+
+def test_setup_doctor_report_env_write_and_install_gate(tmp_path):
+    rep = setup_doctor.run_doctor(repo_root=REPO_ROOT)
+    assert rep["os"] in ("windows", "macos", "linux")
+    assert "python" in rep and "apps" in rep and "recommended_plugins" in rep
+    for req_app in ("git", "bambu_studio", "blender", "orca_slicer"):
+        assert req_app in rep["apps"]
+        assert rep["apps"][req_app]["install_cmd"]
+        assert rep["apps"][req_app]["url"].startswith("https://")
+    assert len(rep["recommended_plugins"]) >= 2
+
+    # Safety gate: OS app installer MUST require confirmed=True
+    with pytest.raises(PermissionError, match="SAFETY GATE"):
+        setup_doctor.install_missing_apps(rep, confirmed=False)
+
+    # Auto-write .env preserves custom comments and writes detected paths cleanly
+    fake_env = tmp_path / ".env"
+    fake_env.write_text("# User custom comment\n", encoding="utf-8")
+    setup_doctor.write_detected_env(rep, env_path=fake_env)
+    txt = fake_env.read_text(encoding="utf-8")
+    assert "# User custom comment" in txt
+    if rep["apps"]["blender"]["installed"]:
+        assert "BLENDER_EXE=" in txt
 
 
 # ---------------------------------------------------------------------------

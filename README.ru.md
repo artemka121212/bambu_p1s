@@ -50,25 +50,28 @@
 
 ## Быстрый старт
 
-### Требования
-- **Python 3.11+**
-- **Bambu Studio `2.9.2+`** (для сборки `.3mf` и CLI-проверки `--slice 0`; опционально **OrcaSlicer `2.5+`**)
-- **Blender `5.2+`** (для 6-видового QA-рендера и резервного лечения сеток)
+### Вариант A — Установка в 1 запрос через AI-агента (Claude Code, Codex, Cursor, Antigravity)
 
-### Установка и запуск
+Склонируйте репозиторий, откройте его в **Claude Code**, **OpenAI Codex**, **Cursor** или **Antigravity** и напишите агенту:
 
-1. Создайте изолированное виртуальное окружение и установите зависимости:
+> *«Установи и настрой этого 3D-агента под Bambu P1S на моём компьютере.»*
+
+Агент сам прочитает [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md), запустит диагностику [`scripts/setup_doctor.py`](scripts/setup_doctor.py) (работает на стандартном Python без библиотек), проверит **Python 3.11+ / `.venv`**, **Git**, **Bambu Studio `2.9.2+`**, **Blender `5.2+`**, опциональный **OrcaSlicer `2.5+`** и рекомендуемые MCP-плагины (**Context7**, **Blender MCP**), и сразу предложит доустановить всё недостающее и прогнать тесты `pytest`.
+
+### Вариант B — Ручная установка
 
 ```bash
-python -m venv .venv
-# Windows PowerShell:
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-# macOS / Linux:
-# .venv/bin/python -m pip install -r requirements.txt
+# 1. Проверить окружение (Python 3.11+, Git, Bambu Studio, Blender, опционально OrcaSlicer и плагины)
+python scripts/setup_doctor.py
+
+# 2. Автоматически создать .venv, установить requirements.txt и прописать пути программ в .env
+python scripts/setup_doctor.py --install-python-env
+
+# (Опционально: установить недостающие программы через winget/brew после проверки списка)
+python scripts/setup_doctor.py --install-missing-apps --confirm-install
 ```
 
-2. Если Bambu Studio, Blender или OrcaSlicer установлены в нестандартные папки, скопируйте `.env.example` в `.env` и укажите `BLENDER_EXE` / `BAMBU_STUDIO_EXE` / `ORCA_SLICER_EXE`.
-3. Запускайте пайплайн P1S из корня репозитория:
+### Запуск пайплайна P1S
 
 ```bash
 # 1. DFM-аудит эталонного параметрического кронштейна
@@ -97,7 +100,7 @@ pytest -v
 | Папка | Содержимое |
 | :--- | :--- |
 | `.agents/` | Агенты (`cad_engineer`, `blender_sculptor`, `visual_inspector`, `print_slicer`), правила печати/оборудования P1S и навыки |
-| `scripts/` | Параметрический CAD и сборки (`cad_core`, `assembly_core`, `calibration_suite`, `relief_generator`, `reverse_engineer`, `cylinder_projector`), DFM-валидатор, лечение `manifold3d`/Blender 5.2 и QA-рендер, сборщик под Bambu Studio `2.9.2`, инспектор и пост-обработка G-code |
+| `scripts/` | Диагностика и установщик (`setup_doctor`), параметрический CAD и сборки (`cad_core`, `assembly_core`, `calibration_suite`, `relief_generator`, `reverse_engineer`, `cylinder_projector`), DFM-валидатор, лечение `manifold3d`/Blender 5.2 и QA-рендер, сборщик под Bambu Studio `2.9.2`, инспектор и пост-обработка G-code |
 | `profiles/` | Откалиброванные JSON-профили P1S (`petg_rapid_black_bs29_v2.json`, `deeplee_petg_rapid.json`, `deeplee_petg_rapid_white.json`, `black_petg_hf_calibrated.json`, `deeplee_pla_plus_rapid.json`, `elegoo_pla_matte.json`, `elegoo_petg_pro.json`, `elegoo_asa_abs.json`, `elegoo_tpu_95a.json`), `DEEPLEE_ELEGOO_GUIDE.md` и базовая схема BS `02.09.02.65` для P1S |
 | `deeplee_rapid_black_petg/` | Двуязычный справочник по профилю DeepLee / ELEGOO Rapid PETG Black (`0.2 / 0.4 / 0.6 / 0.8 мм`) |
 | `models/` | Эталонный параметрический пример (`demo_p1s_mounting_bracket.{step,stl,3mf}`) |
