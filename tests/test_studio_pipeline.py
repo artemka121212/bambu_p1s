@@ -1,14 +1,13 @@
 """
-Regression & Verification Suite for Bambu Lab P1S 3D Engineering & Slicing Studio
----------------------------------------------------------------------------------
+Regression & Verification Suite for Bambu Lab P1S 3D Engineering & Slicing Agent
+--------------------------------------------------------------------------------
 Covers:
-1. Bambu Studio 2.9.2.65 base config schema & calibrated filament presets (strict str/list[str] C++ types).
-2. DFM & cavity continuity validator (good manifold solid vs. plugged internal cavity detection).
-3. G-code post-processing (BrickLayers + Sine-Wave Infill, ZAA, Non-Planar Ironing, Layer Rescue,
+1. Bambu Studio 2.9.2.65 P1S base config schema & calibrated filament presets (strict str/list[str] types).
+2. DeepLee / ELEGOO P1S filament profiles (Rapid PETG, PETG Pro, Rapid PLA+, PLA Matte, ASA/ABS, TPU 95A).
+3. DFM & cavity continuity validator + project workspace scaffolder.
+4. G-code post-processing (BrickLayers + Sine-Wave Infill, ZAA, Non-Planar Ironing, Layer Rescue,
    M400 U1 pause, Z-bounded Fuzzy Band) + .gcode.3mf MD5 integrity + G-code Inspector audits.
-4. Spool Ledger (multi-plate budget math, full & proportional deduction, print history, OpenTag3D NFC JSON).
-5. Offline OpenCV camera failure / spaghetti vision detector (clean structured bed vs. chaotic tangle).
-6. End-to-end real Bambu Studio CLI slice verification (--slice 0) with the BS 2.9.2 Q12 profile.
+5. End-to-end real headless Bambu Studio CLI slice verification (--slice 0) with the BS 2.9.2 Q12 profile.
 """
 
 import hashlib
@@ -18,8 +17,6 @@ import sys
 import zipfile
 from pathlib import Path
 
-import cv2
-import numpy as np
 import pytest
 import trimesh
 
@@ -28,12 +25,12 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import bambu_p1s_client
 import bambu_project_builder
 import dfm_validator
 import gcode_inspector
 import gcode_postprocess
-import spool_ledger
+import project_manager
+import slicer_decision_engine
 
 
 # ---------------------------------------------------------------------------
@@ -64,12 +61,20 @@ def test_base_config_strict_bambu_types():
         assert isinstance(cfg[k], list) and all(isinstance(x, str) for x in cfg[k])
 
 
-def test_calibrated_profiles_load_and_petg_aux_zero():
+def test_calibrated_profiles_load_and_safety_invariants():
     choices = bambu_project_builder.discover_material_choices()
-    assert "petg_rapid_bs29" in choices
-    assert "deeplee_petg_rapid" in choices
-    assert "black_petg_hf_calibrated" in choices
-    assert "spools.example" not in choices
+    for key in (
+        "petg_rapid_bs29",
+        "deeplee_petg_rapid",
+        "deeplee_petg_rapid_white",
+        "black_petg_hf_calibrated",
+        "deeplee_pla_plus_rapid",
+        "elegoo_pla_matte",
+        "elegoo_petg_pro",
+        "elegoo_asa_abs",
+        "elegoo_tpu_95a",
+    ):
+        assert key in choices, f"Expected profile '{key}' to be discoverable"
 
     p29 = bambu_project_builder.load_filament_profile("petg_rapid_bs29")
     assert p29["preset_id"] == "petg_rapid_black_bs29_v2"
@@ -79,6 +84,18 @@ def test_calibrated_profiles_load_and_petg_aux_zero():
     assert p29["nozzles"]["0.6"]["nozzle_first_layer"] == 230
     assert p29["nozzles"]["0.6"]["nozzle_other_layers"] == 235
     assert p29["nozzles"]["0.6"]["flow_ratio"] == pytest.approx(0.945)
+
+    for key in ("elegoo_petg_pro", "elegoo_asa_abs", "elegoo_tpu_95a"):
+        prof = bambu_project_builder.load_filament_profile(key)
+        assert prof["cooling"]["auxiliary_fan_speed"] == 0
+    assert bambu_project_builder.load_filament_profile("elegoo_tpu_95a")["ams_compatible"] is False
+
+    _, m_pro, _ = slicer_decision_engine.analyze_user_prompt("Watertight cover in ELEGOO PETG Pro")
+    assert m_pro == "elegoo_petg_pro"
+    _, m_asa, _ = slicer_decision_engine.analyze_user_prompt("Outdoor UV ASA bracket")
+    assert m_asa == "elegoo_asa_abs"
+    _, m_tpu, _ = slicer_decision_engine.analyze_user_prompt("Flexible TPU 95A bumper")
+    assert m_tpu == "elegoo_tpu_95a"
 
 
 def test_expand_filament_arrays_dual_flush_matrix():
@@ -102,7 +119,7 @@ def test_expand_filament_arrays_dual_flush_matrix():
 
 
 # ---------------------------------------------------------------------------
-# 2. DFM Validator (Manifold & Cavity Safety)
+# 2. DFM Validator & Project Manager Scaffold
 # ---------------------------------------------------------------------------
 
 def test_dfm_validator_clean_solid_passes(tmp_path):
@@ -114,6 +131,20 @@ def test_dfm_validator_clean_solid_passes(tmp_path):
     assert rep["passed"] is True
     assert rep["is_watertight"] is True
     assert rep["topology"]["shell_count"] == 1
+
+
+def test_project_manager_slug_validation_and_scaffold(tmp_path, monkeypatch):
+    monkeypatch.setattr(project_manager, "PROJECTS_DIR", tmp_path / "projects")
+    with pytest.raises(ValueError):
+        project_manager.sanitize_slug("../escape")
+    with pytest.raises(ValueError):
+        project_manager.sanitize_slug("bad{inject}")
+
+    proj_dir = project_manager.init_project("clean_bracket_v2")
+    for sub in ("src", "models", "plates", "docs", "previews"):
+        assert (proj_dir / sub).is_dir()
+    src_text = (proj_dir / "src" / "generator.py").read_text(encoding="utf-8")
+    assert "2.10" in src_text
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +165,6 @@ def _make_sample_gcode(layers: int = 8, lh: float = 0.20) -> str:
     ]
     for i in range(layers):
         z = round((i + 1) * lh, 3)
-        # Taper outer perimeter horizontally on upper layers to exercise ZAA & non-planar ironing
         inset = i * 0.45 if i >= 2 else 0.0
         x0, x1 = 40.0 + inset, 80.0 - inset
         y0, y1 = 40.0 + inset, 80.0 - inset
@@ -194,7 +224,6 @@ def _make_sample_gcode_3mf(path: Path, gcode_text: str, used_g: float = 42.5) ->
 def test_gcode_postprocessors_and_md5_sync(tmp_path):
     src_3mf = _make_sample_gcode_3mf(tmp_path / "sample.gcode.3mf", _make_sample_gcode())
 
-    # 1. BrickLayers + Sine-Wave Infill
     out_brick = tmp_path / "sample_brick.gcode.3mf"
     r_brick = gcode_postprocess.apply_brick_layers(str(src_3mf), str(out_brick), sine_infill=True)
     assert r_brick["loops_shifted"] > 0
@@ -209,7 +238,6 @@ def test_gcode_postprocessors_and_md5_sync(tmp_path):
     assert aud["aux_fan_max_pwm"] == 0
     assert 0.025 in aud["m900_pa_values"]
 
-    # 2. Z Anti-Aliasing (ZAA)
     out_zaa = tmp_path / "sample_zaa.gcode.3mf"
     r_zaa = gcode_postprocess.apply_z_anti_aliasing(str(src_3mf), str(out_zaa))
     assert r_zaa["moves_antialiased"] > 0
@@ -217,7 +245,6 @@ def test_gcode_postprocessors_and_md5_sync(tmp_path):
     assert aud_zaa["zaa_detected"] is True
     assert aud_zaa["passed_gcode_audit"] is True
 
-    # 3. Non-Planar Top Ironing
     out_npi = tmp_path / "sample_npi.gcode.3mf"
     r_npi = gcode_postprocess.apply_non_planar_ironing(str(src_3mf), str(out_npi), max_slope_deg=28.0)
     assert r_npi["ironing_passes"] > 0
@@ -225,7 +252,6 @@ def test_gcode_postprocessors_and_md5_sync(tmp_path):
     assert aud_npi["non_planar_ironing_detected"] is True
     assert aud_npi["ironing_detected"] is True
 
-    # 4. Layer Rescue (must use G28 X Y only, never bare G28/G29)
     out_rescue = tmp_path / "sample_rescue.gcode.3mf"
     r_res = gcode_postprocess.create_layer_rescue(str(src_3mf), str(out_rescue), resume_z_mm=0.8)
     assert r_res["skipped_layers"] >= 3
@@ -236,7 +262,6 @@ def test_gcode_postprocessors_and_md5_sync(tmp_path):
     assert "G29.2 S1" in txt
     assert "X10 Y10" not in txt
 
-    # 5. Pause injection + Fuzzy band
     out_pause = tmp_path / "sample_pause.gcode.3mf"
     gcode_postprocess.inject_pause_gcode(str(src_3mf), str(out_pause), pause_z_mm=0.6)
     aud_p = gcode_inspector.inspect_gcode(str(out_pause), is_petg=True)
@@ -248,74 +273,7 @@ def test_gcode_postprocessors_and_md5_sync(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 4. Spool Ledger: Budget, Proportional Deduction, History & OpenTag3D
-# ---------------------------------------------------------------------------
-
-def test_spool_ledger_budget_deduct_history_and_opentag3d(tmp_path):
-    ledger_p = tmp_path / "spools.json"
-    hist_p = tmp_path / "print_history.json"
-    spool_ledger.set_slot(1, "petg_rapid_bs29", weight_g=1000.0, remaining_g=500.0, status="loaded", path=ledger_p)
-    spool_ledger.set_slot(2, "petg_rapid_bs29", weight_g=1000.0, remaining_g=1000.0, status="unloaded", path=ledger_p)
-
-    plate_a = _make_sample_gcode_3mf(tmp_path / "plate_a.gcode.3mf", _make_sample_gcode(), used_g=320.0)
-    plate_b = _make_sample_gcode_3mf(tmp_path / "plate_b.gcode.3mf", _make_sample_gcode(), used_g=280.0)
-
-    budget = spool_ledger.check_batch_budget([str(plate_a), str(plate_b)], primary_slot="1", path=ledger_p)
-    assert budget["fits_primary_spool"] is False
-    assert budget["fits_combined_with_margin"] is True
-    assert budget["per_plate"][0]["needs_refill_on_this_plate"] is False
-    assert budget["per_plate"][1]["needs_refill_on_this_plate"] is True
-
-    # Proportional deduction (50% canceled print of 320g => 160g deducted)
-    ded = spool_ledger.deduct_from_3mf(str(plate_a), ams_mapping=[0], scale_factor=0.5, path=ledger_p)
-    assert ded[0]["used_g"] == pytest.approx(160.0)
-    assert spool_ledger.get_slot(1, path=ledger_p)["remaining_g"] == pytest.approx(340.0)
-
-    # Print history recording
-    rec = spool_ledger.record_print_job("plate_a.gcode.3mf", "FAILED", progress_pct=50, used_g=160.0, path=hist_p)
-    assert rec["status"] == "FAILED"
-    assert len(spool_ledger.load_print_history(hist_p)["jobs"]) == 1
-
-    # OpenTag3D round-trip
-    tag = spool_ledger.export_opentag3d(1, path=ledger_p)
-    assert tag["schema"] == "opentag3d-v1"
-    assert tag["dry_temp_c"] == 65
-    imp = spool_ledger.import_opentag3d(3, tag, status="staged", path=ledger_p)
-    assert imp["remaining_g"] == pytest.approx(340.0)
-    assert imp["status"] == "staged"
-
-
-# ---------------------------------------------------------------------------
-# 5. Offline Spaghetti / Failure Vision Analyzer
-# ---------------------------------------------------------------------------
-
-def test_offline_camera_spaghetti_detector(tmp_path):
-    # Clean structured bed image (gentle horizontal layers, low chaotic entropy)
-    clean = np.full((360, 640, 3), 45, dtype=np.uint8)
-    for y in range(120, 260, 12):
-        cv2.line(clean, (180, y), (460, y), (95, 95, 95), 2)
-    clean_p = tmp_path / "clean_bed.jpg"
-    cv2.imwrite(str(clean_p), clean)
-
-    # Chaotic spaghetti tangle image (dense isotropic high-contrast strands)
-    rng = np.random.default_rng(42)
-    spag = clean.copy()
-    for _ in range(420):
-        pts = rng.integers(low=[90, 75], high=[550, 305], size=(5, 2), dtype=np.int32)
-        cv2.polylines(spag, [pts], isClosed=False, color=(230, 230, 230), thickness=1)
-    spag_p = tmp_path / "spaghetti.jpg"
-    cv2.imwrite(str(spag_p), spag)
-
-    r_clean = bambu_p1s_client.analyze_camera_frame_for_failure(str(clean_p))
-    r_spag = bambu_p1s_client.analyze_camera_frame_for_failure(str(spag_p), prev_img_path=str(clean_p))
-    assert r_clean["backend"] == "opencv"
-    assert r_clean["suspected_failure"] is False
-    assert r_spag["anomaly_score"] > r_clean["anomaly_score"] + 0.35
-    assert r_spag["suspected_failure"] is True
-
-
-# ---------------------------------------------------------------------------
-# 6. End-to-End Headless Bambu Studio 2.9.2 CLI Slice Smoke Test
+# 4. End-to-End Headless Bambu Studio 2.9.2 CLI Slice Smoke Test
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(
@@ -350,7 +308,6 @@ def test_real_bambu_studio_292_cli_slice_smoke(tmp_path):
     assert 0.025 in ga["m900_pa_values"]
     assert 230 in ga["nozzle_temps_c"] or 235 in ga["nozzle_temps_c"]
 
-    # Confirm BS 2.9.2 keys persisted inside the packaged .3mf
     with zipfile.ZipFile(out_3mf, "r") as zf:
         cfg = json.loads(zf.read("Metadata/project_settings.config"))
     assert cfg["version"] == "02.09.02.65"

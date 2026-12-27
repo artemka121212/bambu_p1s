@@ -28,11 +28,6 @@ import zipfile
 from pathlib import Path
 
 try:
-    import spool_ledger
-except ImportError:
-    spool_ledger = None
-
-try:
     from dotenv import load_dotenv
     ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
     if ENV_PATH.exists():
@@ -181,7 +176,6 @@ def build_custom_gcode_per_layer_xml(
 
 from printer_profiles import (
     get_base_config_path,
-    get_ledger_path,
     get_printer_spec,
     normalize_printer_key,
     resolve_system_filament_id,
@@ -1228,42 +1222,12 @@ def build_bambu_project(
         else:
             mode_key = "PRECISION_FIT" if agg_dfm["cavities"]["has_internal_cavity"] else "MECHANICAL_STRENGTH"
 
-        # Query Live AMS Slots BEFORE resolving filaments if --ams-slot or --ams-slots is provided
+        # Offline AMS slot numbering for multi-slot / --dual builds
         requested_slots = ams_slots if ams_slots else ([ams_slot] if ams_slot else [])
         ams_slot_map = {}
-        if requested_slots:
-            try:
-                from bambu_p1s_client import BambuP1SClient
-                client = BambuP1SClient(printer=printer_key)
-                summary = client.get_formatted_summary()
-                for s in summary.get("ams_slots", []):
-                    if s.get("slot") in requested_slots:
-                        ams_slot_map[int(s["slot"])] = s
-                        print(
-                            f"[*] Live AMS Slot {s['slot']} synced: {s['material']} "
-                            f"({s['color_hex']}, Hum={summary.get('ams_humidity')}/5 {summary.get('ams_humidity_grade')})"
-                        )
-                for w in summary.get("warnings", []):
-                    print(f"    [!] AMS Telemetry Warning: {w}")
-            except Exception as ex:
-                print(f"[!] Note: Live AMS telemetry unreachable ({ex}); using local profile '{material_name}'.")
-
-        ledger_path = get_ledger_path(printer_key)
-        primary_ams = ams_slot_map.get(requested_slots[0]) if requested_slots else None
-        primary_ledger = spool_ledger.get_slot(requested_slots[0], path=ledger_path) if (spool_ledger and requested_slots) else None
+        primary_ams = None
         if material_name == "auto":
-            if primary_ledger and primary_ledger.get("profile"):
-                material_name = primary_ledger["profile"]
-                print(f"[*] Spool Ledger Auto-Profile (Slot {requested_slots[0]}): '{material_name}'")
-            elif primary_ams and "PLA" in primary_ams["material"].upper():
-                material_name = "bambu_pla_basic"
-            else:
-                material_name = "petg_rapid_black_bs29_v2"
-        elif primary_ams:
-            if "PETG" in primary_ams["material"].upper() and "pla" in material_name.lower():
-                material_name = primary_ledger["profile"] if (primary_ledger and "petg" in str(primary_ledger.get("profile", "")).lower()) else "petg_rapid_black_bs29_v2"
-            elif "PLA" in primary_ams["material"].upper() and "petg" in material_name.lower():
-                material_name = primary_ledger["profile"] if (primary_ledger and "pla" in str(primary_ledger.get("profile", "")).lower()) else "bambu_pla_basic"
+            material_name = "petg_rapid_black_bs29_v2"
 
         slicing_plan = _apply_plan_overrides(
             resolve_slicing_parameters(mode_key, material_name, primary_mesh, agg_dfm, nozzle_mm=nozzle_mm),
@@ -1350,19 +1314,9 @@ def build_bambu_project(
             print(f"[*] Dual Breakaway Interface: Part={slot_metas[0]['mat_type']} (Slot 1) | Interface={slot_metas[1]['mat_type']} (Slot 2, {purge_lbl})")
         elif len(requested_slots) > 1:
             for s_idx in requested_slots[1:]:
-                s_ams = ams_slot_map.get(s_idx)
-                s_led = spool_ledger.get_slot(s_idx, path=ledger_path) if spool_ledger else None
-                s_mat = material_name
-                if s_led and s_led.get("profile"):
-                    s_mat = s_led["profile"]
-                elif s_ams:
-                    if "PETG" in s_ams["material"].upper():
-                        s_mat = "petg_rapid_black_bs29_v2"
-                    elif "PLA" in s_ams["material"].upper():
-                        s_mat = "bambu_pla_basic"
                 slot_metas.append(
                     _resolve_filament_meta(
-                        s_mat, nozzle_mm, s_ams, base_fsg_str,
+                        material_name, nozzle_mm, None, base_fsg_str,
                         printer=printer_key, chamber_temp_override=chamber_temp,
                     )
                 )
@@ -2002,11 +1956,11 @@ def main():
         "--material",
         choices=discover_material_choices(),
         default="black_petg_hf_calibrated",
-        help="Calibrated profile name/alias from profiles/*.json (or 'auto' to resolve from Spool Ledger / AMS)",
+        help="Calibrated profile name/alias from profiles/*.json",
     )
     parser.add_argument("--nozzle", type=float, choices=[0.2, 0.4, 0.6, 0.8], default=0.4, help="P1S nozzle diameter in mm (0.2, 0.4, 0.6, or 0.8)")
     parser.add_argument("--quality", help="Override layer height (0.08, 0.12, 0.16, 0.20, 0.24)", default=None)
-    parser.add_argument("--ams-slot", type=int, choices=[1, 2, 3, 4], help="Sync primary filament from live AMS slot (1-4)", default=None)
+    parser.add_argument("--ams-slot", type=int, choices=[1, 2, 3, 4], help="Primary AMS slot mapping (1-4)", default=None)
     parser.add_argument("--ams-slots", nargs="+", type=int, choices=[1, 2, 3, 4], help="Multi-slot AMS mapping for multi-object/dual builds", default=None)
     parser.add_argument("--print-sequence", choices=["by-layer", "by-object"], default="by-layer")
     parser.add_argument("--supports", choices=["auto", "on", "off"], default="auto", help="Support generation policy (default: smart auto)")
@@ -2059,8 +2013,6 @@ def main():
     parser.add_argument("--vent-after", type=int, default=0, help="Post-print chamber exhaust venting duration in seconds (e.g. 180)")
     parser.add_argument("--slicer", choices=["bambu", "orca"], default="bambu", help="Slicer CLI engine ('bambu' = Bambu Studio 2.9.2, 'orca' = OrcaSlicer 2.5+)")
     parser.add_argument("--z-contouring", action="store_true", help="Enable native OrcaSlicer 2.5+ Z-Contouring (ZAA) for smooth shallow slopes")
-    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target Bambu Lab printer ('p1s' or 'x2d', default from DEFAULT_PRINTER in .env)")
-    parser.add_argument("--chamber-temp", type=int, default=None, help="Active chamber heater target °C on Bambu Lab X2D (0-65 °C; ignored on P1S)")
     args = parser.parse_args()
 
     parsed_swaps = None
@@ -2116,8 +2068,7 @@ def main():
         embed_wall_infill=args.embed_wall_infill,
         slicer=args.slicer,
         z_contouring=args.z_contouring,
-        printer=args.printer,
-        chamber_temp=args.chamber_temp,
+        printer="p1s",
     )
     if not args.skip_slice_verify and not res["slice_verification"].get("verified", False):
         sys.exit(1)

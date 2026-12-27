@@ -404,17 +404,16 @@ def render_multiview(model_file: str, output_dir: str = None, keep_individual: b
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="6-View Studio & Cavity QA Renderer (P1S / X2D)")
+    parser = argparse.ArgumentParser(description="6-View Studio & Cavity QA Renderer (Bambu Lab P1S)")
     parser.add_argument("model", help="Path to .stl / .3mf / .step / .obj / .glb")
     parser.add_argument("out_pos", nargs="?", default=None, help="Optional positional output directory")
     parser.add_argument("--out", dest="out_opt", help="Output directory for QA sheet", default=None)
-    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer bed overlay ('p1s' or 'x2d')")
     parser.add_argument("--keep-views", action="store_true", help="Keep individual tile PNGs")
     args = parser.parse_args()
 
     out_dir = args.out_opt or args.out_pos
     try:
-        res = render_multiview(args.model, out_dir, keep_individual=args.keep_views, printer=args.printer)
+        res = render_multiview(args.model, out_dir, keep_individual=args.keep_views, printer="p1s")
         print(f"QA Sheet: {res['sheet_path']}")
     except Exception as exc:
         print(f"[X] QA render error: {exc}", file=sys.stderr)

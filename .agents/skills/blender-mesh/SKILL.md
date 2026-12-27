@@ -26,8 +26,8 @@ Merges micro-seams (`0.0005 mm`), removes degenerate zero-area faces and tiny fl
 python scripts\blender_mesh_tools.py surgical-heal --input "projects\my_part\models\raw.stl" --output "projects\my_part\models\clean.stl"
 ```
 
-### 2. Organic Voxel Remesh (STRICTLY for Solid Sculptures & Raw AI Meshes)
-Seals chaotic non-manifold AI surfaces (`Trellis 2` / `Hunyuan3D`), optionally slices a flat `Z = 0` foot (`--bed-cut`), and **automatically decimates meshes above `250k` faces** so STL files never bloat to `100+ MB`:
+### 2. Organic Voxel Remesh (STRICTLY for Solid Sculptures & Raw Meshes)
+Seals chaotic non-manifold organic surfaces, optionally slices a flat `Z = 0` foot (`--bed-cut`), and **automatically decimates meshes above `250k` faces** so STL files never bloat to `100+ MB`:
 ```powershell
 python scripts\blender_mesh_tools.py remesh --input "raw_ai.stl" --output "solid_ai.stl" --voxel 0.25 --bed-cut 0.4
 ```

@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "bambu-p1s-3d-studio"
+name = "bambu-p1s-3d-agent"
 version = "2.9.2"
-description = "Autonomous CAD, DFM, Blender 5.2, and Bambu Studio / OrcaSlicer engineering pipeline for Bambu Lab P1S + AMS"
+description = "Autonomous CAD, DFM, Blender 5.2, and Bambu Studio / OrcaSlicer engineering agent for Bambu Lab P1S"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -19,13 +19,11 @@ dependencies = [
     "numpy>=2.0.0",
     "scipy>=1.14.0",
     "rtree>=1.2.0",
-    "paho-mqtt>=2.1.0",
     "matplotlib>=3.9.0",
     "pillow>=11.0.0",
     "opencv-python-headless>=4.10.0",
     "fpdf2>=2.8.0",
     "svgpathtools>=1.6.1",
-    "requests>=2.32.0",
     "python-dotenv>=1.0.0",
     "bd-warehouse @ git+https://github.com/gumyr/bd_warehouse.git@48c507baac94231e2eb2c4032848719660f964dc",
 ]

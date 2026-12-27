@@ -1,27 +1,22 @@
-# Local Secrets & Personal Runtime State
+# Local Overrides & Virtual Environments
 .env
 .env.local
-profiles/spools.json
-profiles/spools_*.json
-profiles/print_history.json
-.agents/plugins/
-scripts/session_snapshot_3d.py
-.pytest_cache/
-.ruff_cache/
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
 
 # Python Cache
 __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Personal Local Workspaces, Builds & Sliced Outputs
+# Local Project Workspaces, Inputs & Generated Outputs
 projects/
 work/
 output/
 
-# Temporary Slicing & Build Artifacts
+# Temporary Build & Slicing Artifacts
 *.tmp.*
 *_temp.*
 result.json

@@ -571,7 +571,7 @@ def run_dfm_audit(
     printer: str = None,
     dual_nozzle: bool = False,
 ) -> tuple[dict, trimesh.Trimesh]:
-    """Full DFM & Printability audit for Bambu Lab P1S or X2D (0.2 / 0.4 / 0.6 / 0.8 mm nozzle)."""
+    """Full DFM & Printability audit for Bambu Lab P1S (0.2 / 0.4 / 0.6 / 0.8 mm nozzle)."""
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"File not found: {file_path}")
 
@@ -732,16 +732,14 @@ def print_dfm_report(report: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DFM & Cavity Printability Validator for Bambu Lab P1S / X2D")
+    parser = argparse.ArgumentParser(description="DFM & Cavity Printability Validator for Bambu Lab P1S")
     parser.add_argument("model", help="Path to STL / 3MF / OBJ file")
-    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer ('p1s' or 'x2d', default from .env)")
-    parser.add_argument("--dual-nozzle", action="store_true", help="Validate against X2D dual-nozzle common print zone (235.5x256x256 mm)")
     parser.add_argument("--nozzle", type=float, choices=[0.2, 0.4, 0.6, 0.8], default=0.4, help="Nozzle diameter in mm (0.2, 0.4, 0.6, or 0.8)")
     parser.add_argument("--json", action="store_true", help="Output structured JSON report")
     args = parser.parse_args()
 
     try:
-        report, _ = run_dfm_audit(args.model, nozzle_mm=args.nozzle, printer=args.printer, dual_nozzle=args.dual_nozzle)
+        report, _ = run_dfm_audit(args.model, nozzle_mm=args.nozzle, printer="p1s")
     except Exception as exc:
         print(f"[X] DFM audit error: {exc}", file=sys.stderr)
         sys.exit(1)

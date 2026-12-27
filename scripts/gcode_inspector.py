@@ -118,7 +118,7 @@ def _sample_arc_points(
 
 
 def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> dict:
-    """Audits sliced G-code (.gcode or .gcode.3mf) per-plate for Bambu Lab P1S or X2D calibration & safety."""
+    """Audits sliced G-code (.gcode or .gcode.3mf) per-plate for Bambu Lab P1S calibration & safety."""
     from printer_profiles import get_printer_spec, normalize_printer_key
 
     path = Path(path_str).resolve()
@@ -126,11 +126,7 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
         raise FileNotFoundError(f"G-code file not found: {path}")
 
     plates = _extract_gcode_plates(path)
-    auto_x2d = any(
-        "x2d start gcode" in "\n".join(lines[:200]).lower() or "bambu lab x2d" in "\n".join(lines[:80]).lower()
-        for _, lines in plates
-    )
-    printer_key = normalize_printer_key(printer) if printer else ("x2d" if auto_x2d else "p1s")
+    printer_key = normalize_printer_key(printer) if printer else "p1s"
     spec = get_printer_spec(printer_key)
     check_cutter_box = spec.get("cutter_exclude_xy") is not None
 
@@ -400,14 +396,13 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Deep G-Code & .gcode.3mf Inspector for Bambu Lab P1S / X2D")
+    parser = argparse.ArgumentParser(description="Deep G-Code & .gcode.3mf Inspector for Bambu Lab P1S")
     parser.add_argument("input", help="Path to .gcode or .gcode.3mf file")
-    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer ('p1s' or 'x2d'; auto-detects X2D if omitted)")
     parser.add_argument("--petg", action="store_true", help="Enforce strict PETG checks (Aux fan == 0, M900 PA)")
     parser.add_argument("--json", action="store_true", help="Output JSON")
     args = parser.parse_args()
 
-    res = inspect_gcode(args.input, is_petg=args.petg, printer=args.printer)
+    res = inspect_gcode(args.input, is_petg=args.petg, printer="p1s")
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
