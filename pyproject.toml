@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bambu-p1s-3d-agent"
 version = "2.9.2"
-description = "Autonomous CAD, DFM, Blender 5.2, and Bambu Studio / OrcaSlicer engineering agent for Bambu Lab P1S"
+description = "Autonomous CAD, DFM, Blender 5.2, and Bambu Studio / OrcaSlicer engineering agent for Bambu Lab P1S & X2D"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -18,6 +18,7 @@ dependencies = [
     "manifold3d>=3.0.0",
     "numpy>=2.0.0",
     "scipy>=1.14.0",
+    "scikit-image>=0.24.0",
     "rtree>=1.2.0",
     "matplotlib>=3.9.0",
     "pillow>=11.0.0",
@@ -32,6 +33,51 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
     "ruff>=0.8.0",
+]
+
+[tool.setuptools]
+package-dir = { "" = "scripts", "bambu_p1s_3d_studio_profiles" = "profiles" }
+packages = ["bambu_p1s_3d_studio_profiles"]
+include-package-data = false
+py-modules = [
+    "assembly_core",
+    "auto_orienter",
+    "bambu_project_builder",
+    "blender_mesh_tools",
+    "cad_core",
+    "calibration_suite",
+    "cylinder_projector",
+    "dfm_validator",
+    "gcode_inspector",
+    "gcode_postprocess",
+    "printer_profiles",
+    "project_manager",
+    "relief_generator",
+    "render_2d_blueprint",
+    "render_visual_qa",
+    "reverse_engineer",
+    "setup_doctor",
+    "slicer_decision_engine",
+]
+
+[tool.setuptools.package-data]
+bambu_p1s_3d_studio_profiles = [
+    "DEEPLEE_ELEGOO_GUIDE.md",
+    "README.md",
+    "bambu_p1s_04_base_config.json",
+    "bambu_petg_basic.json",
+    "bambu_pla_basic.json",
+    "bambu_x2d_04_base_config.json",
+    "black_petg_hf_calibrated.json",
+    "deeplee_petg_rapid.json",
+    "deeplee_petg_rapid_white.json",
+    "deeplee_pla_plus.json",
+    "deeplee_pla_plus_rapid.json",
+    "elegoo_asa_abs.json",
+    "elegoo_petg_pro.json",
+    "elegoo_pla_matte.json",
+    "elegoo_tpu_95a.json",
+    "petg_rapid_black_bs29_v2.json",
 ]
 
 [tool.pytest.ini_options]

@@ -23,7 +23,12 @@ from pathlib import Path
 
 M900_RE = re.compile(r"\bM900\s+(?:T\d+\s+)?K([0-9]*\.?[0-9]+)", re.IGNORECASE)
 M620_RE = re.compile(r"^M620\s+S(\d+)A?", re.IGNORECASE)
+M620_10_FLUSH_RE = re.compile(r"^M620\.10\b.*\bL([^\s;]+)", re.IGNORECASE)
 M620_11_RETRACT_RE = re.compile(r"^M620\.11\s+S1\b.*\bE-", re.IGNORECASE)
+VG1_E_RE = re.compile(r"^;VG1\b.*\bE([^\s;]+)", re.IGNORECASE)
+SYNC_T_RE = re.compile(r"^SYNC\b.*\bT([^\s;]+)", re.IGNORECASE)
+TOTAL_FIL_LEN_RE = re.compile(r"^;\s*total filament length \[mm\]\s*:\s*(.+)$", re.IGNORECASE)
+TOTAL_FIL_WT_RE = re.compile(r"^;\s*total filament weight \[g\]\s*:\s*(.+)$", re.IGNORECASE)
 M400_U1_RE = re.compile(r"^M400\s+U1\b", re.IGNORECASE)
 M106_P2_RE = re.compile(r"^M106\s+P2\s+S(\d+)", re.IGNORECASE)
 M106_P3_RE = re.compile(r"^M106\s+P3\s+S(\d+)", re.IGNORECASE)
@@ -118,7 +123,7 @@ def _sample_arc_points(
 
 
 def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> dict:
-    """Audits sliced G-code (.gcode or .gcode.3mf) per-plate for Bambu Lab P1S calibration & safety."""
+    """Audits sliced G-code (.gcode or .gcode.3mf) per-plate for Bambu Lab P1S or X2D calibration & safety."""
     from printer_profiles import get_printer_spec, normalize_printer_key
 
     path = Path(path_str).resolve()
@@ -126,7 +131,11 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
         raise FileNotFoundError(f"G-code file not found: {path}")
 
     plates = _extract_gcode_plates(path)
-    printer_key = normalize_printer_key(printer) if printer else "p1s"
+    auto_x2d = any(
+        "x2d start gcode" in "\n".join(lines[:200]).lower() or "bambu lab x2d" in "\n".join(lines[:80]).lower()
+        for _, lines in plates
+    )
+    printer_key = normalize_printer_key(printer) if printer else ("x2d" if auto_x2d else "p1s")
     spec = get_printer_spec(printer_key)
     check_cutter_box = spec.get("cutter_exclude_xy") is not None
 
@@ -154,8 +163,11 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
     bed_exclusion_violations = 0
     total_lines = 0
     arc_moves_count = 0
+    total_extrusion_moves = 0
+    plate_results: list[dict] = []
+    plate_format_issues: list[str] = []
 
-    for _plate_name, lines in plates:
+    for plate_name, lines in plates:
         total_lines += len(lines)
         # Per-plate isolated state (prevents Plate 2 start G-code from bleeding into Plate 1!)
         last_extruder = None
@@ -165,10 +177,23 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
         curr_feed_mm_min = 3000.0
         in_bridge = False
         plate_layers = 0
+        plate_extrusion_moves = 0
         layer_time_s = 0.0
         in_body = False
         in_machine_end = False
         in_custom_gcode = False
+        corrupt_value_issues: list[str] = []
+
+        def _check_sane_float(raw_tok: str, lo: float, hi: float, label: str) -> None:
+            if len(corrupt_value_issues) >= 5:
+                return
+            try:
+                val = float(raw_tok)
+            except ValueError:
+                corrupt_value_issues.append(f"{plate_name}: non-numeric {label} ({raw_tok!r})")
+                return
+            if not math.isfinite(val) or val < lo or val > hi:
+                corrupt_value_issues.append(f"{plate_name}: corrupt/out-of-range {label} ({raw_tok!r})")
 
         for raw in lines:
             line = raw.strip()
@@ -177,6 +202,22 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
 
             if line.startswith(";"):
                 low = line.lower()
+                m_vg1 = VG1_E_RE.match(line)
+                if m_vg1:
+                    _check_sane_float(m_vg1.group(1), -500.0, 2000.0, ";VG1 flush extrusion E")
+                    continue
+                m_tlen = TOTAL_FIL_LEN_RE.match(line)
+                if m_tlen:
+                    for tok in m_tlen.group(1).split(","):
+                        if tok.strip():
+                            _check_sane_float(tok.strip(), 0.0, 500_000.0, "total filament length [mm]")
+                    continue
+                m_twt = TOTAL_FIL_WT_RE.match(line)
+                if m_twt:
+                    for tok in m_twt.group(1).split(","):
+                        if tok.strip():
+                            _check_sane_float(tok.strip(), 0.0, 50_000.0, "total filament weight [g]")
+                    continue
                 if low.startswith("; bricklayers_applied"):
                     brick_layers_detected = True
                 elif low.startswith("; sine_infill_applied"):
@@ -206,7 +247,7 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
                         curr_z = float(line.split(":", 1)[1].strip())
                     except ValueError:
                         pass
-                elif low.startswith("; change_layer"):
+                elif low.startswith("; change_layer") or low.startswith(";layer_change"):
                     if in_body and plate_layers >= 1 and 0.0 < layer_time_s < 5.0:
                         short_layers_under_5s += 1
                     in_body = True
@@ -247,6 +288,14 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
 
             if M620_11_RETRACT_RE.match(code):
                 long_retract_m620_11_count += 1
+
+            m_fl = M620_10_FLUSH_RE.match(code)
+            if m_fl:
+                _check_sane_float(m_fl.group(1), 0.0, 2000.0, "M620.10 flush length L")
+
+            m_sync = SYNC_T_RE.match(code)
+            if m_sync:
+                _check_sane_float(m_sync.group(1), 0.0, 3600.0, "SYNC wait T")
 
             if M400_U1_RE.match(code):
                 pause_z_heights.append(round(curr_z, 3))
@@ -321,6 +370,9 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
                     dist, arc_pts = _sample_arc_points(curr_x, curr_y, px, py, i_off, j_off, cw=(g_num == "2"))
                     if dist > 0.0 and in_body:
                         layer_time_s += dist / max(curr_feed_mm_min / 60.0, 1.0)
+                    if is_extruding and dist > 1e-6 and in_body:
+                        plate_extrusion_moves += 1
+                        total_extrusion_moves += 1
                     if check_cutter_box and is_extruding and in_body and plate_layers >= 1 and not in_custom_gcode:
                         if any(
                             _segment_intersects_box(arc_pts[k][0], arc_pts[k][1], arc_pts[k + 1][0], arc_pts[k + 1][1])
@@ -331,6 +383,9 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
                     dist = math.hypot(px - curr_x, py - curr_y)
                     if dist > 0.0 and in_body:
                         layer_time_s += dist / max(curr_feed_mm_min / 60.0, 1.0)
+                    if is_extruding and dist > 1e-6 and in_body:
+                        plate_extrusion_moves += 1
+                        total_extrusion_moves += 1
                     if check_cutter_box and is_extruding and in_body and plate_layers >= 1 and not in_custom_gcode:
                         if _segment_intersects_box(curr_x, curr_y, px, py):
                             bed_exclusion_violations += 1
@@ -344,7 +399,27 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
         if in_body and plate_layers >= 1 and 0.0 < layer_time_s < 5.0:
             short_layers_under_5s += 1
 
-    issues: list[str] = []
+        p_issues = []
+        non_empty_lines = sum(1 for ln in lines if ln.strip())
+        if non_empty_lines == 0:
+            p_issues.append(f"{plate_name}: empty G-code file (0 lines).")
+        elif plate_layers == 0:
+            p_issues.append(
+                f"{plate_name}: zero recognized print layers (missing '; CHANGE_LAYER' / ';LAYER_CHANGE' markers)."
+            )
+        elif plate_extrusion_moves == 0:
+            p_issues.append(f"{plate_name}: zero print extrusion moves detected in recognized layer body.")
+        p_issues.extend(corrupt_value_issues)
+        plate_format_issues.extend(p_issues)
+        plate_results.append({
+            "plate": plate_name,
+            "lines": len(lines),
+            "layers": plate_layers,
+            "extrusion_moves": plate_extrusion_moves,
+            "issues": p_issues,
+        })
+
+    issues: list[str] = list(plate_format_issues)
     warnings: list[str] = []
     if is_petg and aux_fan_max_pwm > 0:
         issues.append(f"PETG Auxiliary fan active in G-code (M106 P2 S{aux_fan_max_pwm}) -- risks warping!")
@@ -365,8 +440,10 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
         "file": path.name,
         "printer": printer_key,
         "plates_scanned": len(plates),
+        "plate_results": plate_results,
         "lines_scanned": total_lines,
         "layer_count": layer_count,
+        "extrusion_moves": total_extrusion_moves,
         "arc_moves_count": arc_moves_count,
         "m900_pa_values": m900_values,
         "filament_swaps": filament_swaps,
@@ -396,13 +473,14 @@ def inspect_gcode(path_str: str, is_petg: bool = False, printer: str = None) -> 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Deep G-Code & .gcode.3mf Inspector for Bambu Lab P1S")
+    parser = argparse.ArgumentParser(description="Deep G-Code & .gcode.3mf Inspector for Bambu Lab P1S / X2D")
     parser.add_argument("input", help="Path to .gcode or .gcode.3mf file")
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer ('p1s' or 'x2d'; auto-detects X2D if omitted)")
     parser.add_argument("--petg", action="store_true", help="Enforce strict PETG checks (Aux fan == 0, M900 PA)")
     parser.add_argument("--json", action="store_true", help="Output JSON")
     args = parser.parse_args()
 
-    res = inspect_gcode(args.input, is_petg=args.petg, printer="p1s")
+    res = inspect_gcode(args.input, is_petg=args.petg, printer=args.printer)
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:

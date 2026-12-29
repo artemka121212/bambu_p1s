@@ -53,9 +53,7 @@ def generate_aruco_calibration_sheet(output_pdf: str, output_png: str = None) ->
 
     out_pdf = Path(output_pdf).resolve()
     out_pdf.parent.mkdir(parents=True, exist_ok=True)
-    if output_png is None:
-        out_png = str(out_pdf.with_suffix(".png"))
-    out_png_p = Path(output_png).resolve()
+    out_png_p = Path(output_png).resolve() if output_png else out_pdf.with_suffix(".png")
 
     px_per_mm = 10.0
     w_px = int(round(A4_W_MM * px_per_mm))
@@ -197,9 +195,10 @@ def rectify_photo_to_metric_blueprint(
             pix_dist = math.hypot(x2 - x1, y2 - y1)
             if pix_dist < 1.0:
                 raise ValueError("Caliper pixel span is too small.")
+            # Preserve exact isotropic aspect ratio & pixel density (never clamp W/H independently! M14)
             scale = (caliper_mm * px_per_mm) / pix_dist
-            out_w = max(100, int(round(img.shape[1] * scale)))
-            out_h = max(100, int(round(img.shape[0] * scale)))
+            out_w = max(1, int(round(img.shape[1] * scale)))
+            out_h = max(1, int(round(img.shape[0] * scale)))
             rectified = cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
         else:
             found = sorted(set(int(x) for x in ids.flatten().tolist())) if ids is not None else []

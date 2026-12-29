@@ -54,7 +54,7 @@ def run_blender_script(python_script_str: str, extra_args: list[str] | None = No
     if not os.path.isfile(BLENDER_EXE):
         raise FileNotFoundError(f"Blender executable not found at {BLENDER_EXE}")
 
-    cmd = [BLENDER_EXE, "--background", "--python-expr", python_script_str]
+    cmd = [BLENDER_EXE, "--background", "--python-exit-code", "1", "--python-expr", python_script_str]
     if extra_args:
         cmd.extend(["--"] + [str(a) for a in extra_args])
 
@@ -562,19 +562,215 @@ def decimate_mesh(input_mesh: str, output_mesh: str, ratio: float = 0.5) -> str:
     return run_blender_script(BLENDER_TOOL_SCRIPT, extra_args=[payload])
 
 
+def solid_extract_mesh(
+    input_mesh: str,
+    output_mesh: str,
+    target_height_mm: float | None = None,
+    pitch_mm: float | None = None,
+    bed_cut_mm: float = 0.40,
+    max_faces: int = 245000,
+    ground_z0: bool = True,
+    keep_multi_components: bool = False,
+) -> dict:
+    """
+    2D+3D horizontal-slice flood-fill solid manifold extractor + Marching Cubes.
+    Strictly for stubborn raw/pinholed AI meshes (NEVER use on hollow CAD containers or screw threads!).
+    Closes collar/base pinholes without voxel bloating, grounds at Z=0, and caps <= 245k faces.
+    """
+    _validate_output_ext(output_mesh)
+    import numpy as np
+    import trimesh
+    from scipy import ndimage
+    from skimage.measure import marching_cubes
+
+    in_p = Path(input_mesh).resolve()
+    out_p = Path(output_mesh).resolve()
+    if not in_p.exists():
+        raise FileNotFoundError(f"Input mesh not found: {in_p}")
+
+    loaded = trimesh.load(str(in_p), force="scene")
+    m = loaded.to_geometry() if isinstance(loaded, trimesh.Scene) else loaded
+    if m is None or len(m.faces) == 0:
+        raise RuntimeError(f"Empty mesh loaded from {in_p}")
+
+    verts = m.vertices.astype(np.float64).copy()
+    z_min, z_max = float(verts[:, 2].min()), float(verts[:, 2].max())
+    cur_h = max(1e-6, z_max - z_min)
+    if target_height_mm is not None and target_height_mm > 0:
+        scale = float(target_height_mm) / cur_h
+        if ground_z0:
+            verts[:, 2] -= z_min
+            verts *= scale
+        else:
+            center = 0.5 * (verts.min(axis=0) + verts.max(axis=0))
+            verts = (verts - center) * scale + center
+        eff_h = float(target_height_mm)
+    else:
+        eff_h = cur_h
+
+    m_scaled = trimesh.Trimesh(vertices=verts, faces=m.faces, process=False)
+    max_ext = float(m_scaled.extents.max())
+    if pitch_mm is None or pitch_mm <= 0:
+        use_pitch = max_ext / 240.0
+    else:
+        use_pitch = float(pitch_mm)
+        if max_ext / use_pitch > 400.0:
+            use_pitch = max_ext / 400.0
+        elif max_ext / use_pitch < 48.0:
+            use_pitch = max_ext / 96.0
+
+    rng_state = np.random.get_state()
+    np.random.seed(42)
+    try:
+        pts_surf, _ = trimesh.sample.sample_surface(m_scaled, count=900000)
+    finally:
+        np.random.set_state(rng_state)
+    pts_all = np.vstack([verts, pts_surf])
+
+    pad = 12
+    bmin = pts_all.min(axis=0) - pad * use_pitch
+    bmax = pts_all.max(axis=0) + pad * use_pitch
+    shape = np.ceil((bmax - bmin) / use_pitch).astype(int) + 1
+    ijk = np.clip(np.round((pts_all - bmin) / use_pitch).astype(int), pad - 2, shape - (pad - 1))
+
+    occ = np.zeros(tuple(shape), dtype=bool)
+    occ[ijk[:, 0], ijk[:, 1], ijk[:, 2]] = True
+
+    struct26 = ndimage.generate_binary_structure(3, 3)
+    struct6 = ndimage.generate_binary_structure(3, 1)
+    bbox_vol = float(np.prod(np.maximum(m_scaled.extents, 1e-6)))
+    shell_vol = float(occ.sum()) * (use_pitch ** 3)
+    min_solid_vol = max(bbox_vol * 0.14, shell_vol * 2.2, (use_pitch ** 3) * 400.0)
+
+    solid = None
+    best_vol = 0.0
+    for n_iter in (1, 2, 3, 4, 6, 8):
+        st = struct26 if n_iter <= 2 else struct6
+        closed = ndimage.binary_dilation(occ, structure=st, iterations=n_iter)
+        filled = closed.copy()
+        # Per-slice 2D fill along all 3 axes (X, Y, Z) eliminates both vertical pinholes and horizontal air-slits!
+        for xi in range(filled.shape[0]):
+            sl = filled[xi, :, :]
+            if sl.any():
+                filled[xi, :, :] = ndimage.binary_fill_holes(sl)
+        for yi in range(filled.shape[1]):
+            sl = filled[:, yi, :]
+            if sl.any():
+                filled[:, yi, :] = ndimage.binary_fill_holes(sl)
+        for zi in range(filled.shape[2]):
+            sl = filled[:, :, zi]
+            if sl.any():
+                filled[:, :, zi] = ndimage.binary_fill_holes(sl)
+        filled = ndimage.binary_fill_holes(filled)
+
+        lbl, n_lbl = ndimage.label(filled)
+        if n_lbl > 1:
+            sizes = np.bincount(lbl.ravel())
+            sizes[0] = 0
+            max_sz = int(sizes.max())
+            if keep_multi_components:
+                keep_ids = np.where(sizes >= max(1, int(max_sz * 0.01)))[0]
+                filled = np.isin(lbl, keep_ids)
+            else:
+                filled = lbl == int(np.argmax(sizes))
+
+        eroded = ndimage.binary_erosion(filled, structure=st, iterations=n_iter)
+        eroded = ndimage.binary_fill_holes(eroded)
+        if not eroded.any():
+            cand = filled
+        else:
+            lbl2, n_lbl2 = ndimage.label(eroded)
+            if n_lbl2 > 1:
+                sizes2 = np.bincount(lbl2.ravel())
+                sizes2[0] = 0
+                max_sz2 = int(sizes2.max())
+                if keep_multi_components:
+                    keep_ids2 = np.where(sizes2 >= max(1, int(max_sz2 * 0.01)))[0]
+                    cand = np.isin(lbl2, keep_ids2)
+                else:
+                    cand = lbl2 == int(np.argmax(sizes2))
+            else:
+                cand = eroded
+
+        z_idx = np.where(cand.any(axis=(0, 1)))[0]
+        h_est = (z_idx[-1] - z_idx[0]) * use_pitch if len(z_idx) > 1 else 0.0
+        vol_est = float(cand.sum()) * (use_pitch ** 3)
+        # Plateau check: once above min_solid_vol, stop at the sharpest (smallest n_iter)
+        # solid as soon as the next iteration yields <5% additional interior fill!
+        if solid is not None and best_vol >= min_solid_vol and vol_est <= best_vol * 1.05:
+            break
+        if vol_est > best_vol:
+            best_vol = vol_est
+            solid = cand
+
+    if solid is None or not solid.any():
+        raise RuntimeError(f"solid_extract_mesh produced empty volume for {in_p}")
+
+    vol_f = ndimage.gaussian_filter(solid.astype(np.float32), sigma=1.05)
+    mc_v, mc_f, _, _ = marching_cubes(vol_f, level=0.5, spacing=(use_pitch, use_pitch, use_pitch))
+    mc_v = mc_v + bmin[None, :]
+
+    out_m = trimesh.Trimesh(vertices=mc_v, faces=mc_f, process=True)
+    if out_m.volume < 0:
+        out_m.invert()
+    comps = out_m.split(only_watertight=False)
+    if len(comps) > 1:
+        comps.sort(key=lambda c: len(c.faces), reverse=True)
+        if keep_multi_components:
+            min_f = max(20, int(len(comps[0].faces) * 0.01))
+            kept = []
+            for c in comps:
+                if len(c.faces) >= min_f:
+                    if c.volume < 0:
+                        c.invert()
+                    kept.append(c)
+            out_m = trimesh.util.concatenate(kept) if kept else comps[0]
+        else:
+            out_m = comps[0]
+
+    if ground_z0:
+        b0, b1 = out_m.bounds
+        out_m.apply_translation([-(b0[0] + b1[0]) * 0.5, -(b0[1] + b1[1]) * 0.5, -b0[2]])
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_raw = out_p.with_name(f"{out_p.stem}._solid_{os.getpid()}_tmp{out_p.suffix}")
+    out_m.export(str(tmp_raw))
+    try:
+        cur_faces = len(out_m.faces)
+        if cur_faces > max_faces:
+            decimate_mesh(str(tmp_raw), str(tmp_raw), ratio=max(0.05, float(max_faces) / float(cur_faces)))
+        if bed_cut_mm > 0:
+            planar_bed_cut(str(tmp_raw), str(out_p), bed_cut_mm=bed_cut_mm, ground_z0=ground_z0)
+        else:
+            os.replace(tmp_raw, out_p)
+    finally:
+        tmp_raw.unlink(missing_ok=True)
+
+    final_m = trimesh.load(str(out_p), force="mesh")
+    return {
+        "output": str(out_p),
+        "faces": int(len(final_m.faces)),
+        "watertight": bool(final_m.is_watertight),
+        "volume_mm3": round(float(final_m.volume), 2),
+        "pitch_mm": round(use_pitch, 4),
+        "extents_mm": [round(float(x), 2) for x in final_m.extents],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Blender 5.2 + Manifold3D Mesh Processing & Cavity-Safe Healing Bridge")
-    parser.add_argument("command", choices=["surgical-heal", "remesh", "bed-cut", "hollow-shell", "decimate", "check"])
+    parser.add_argument("command", choices=["surgical-heal", "remesh", "bed-cut", "hollow-shell", "decimate", "solid-extract", "check"])
     parser.add_argument("input_pos", nargs="?", default=None, help="Optional positional input mesh path")
     parser.add_argument("output_pos", nargs="?", default=None, help="Optional positional output mesh path")
     parser.add_argument("--input", dest="input_opt", default=None, help="Input mesh file (.stl, .obj, .glb)")
     parser.add_argument("--output", dest="output_opt", default=None, help="Output mesh file (.stl, .obj)")
     parser.add_argument("--backend", choices=["auto", "manifold", "blender"], default="auto")
-    parser.add_argument("--voxel", type=float, default=0.25, help="Voxel size in mm for organic remeshing (default: 0.25)")
+    parser.add_argument("--voxel", type=float, default=None, help="Voxel size in mm (default: 0.25 for remesh, auto for solid-extract)")
     parser.add_argument("--bed-cut", type=float, default=None, help="Planar bottom cut in mm (default: 0.40 for bed-cut, 0.0 for remesh)")
     parser.add_argument("--wall", type=float, default=2.4, help="Wall thickness in mm for hollow-shell mode")
     parser.add_argument("--drain-radius", type=float, default=4.0, help="Bottom drain/vent radius in mm (0 to disable)")
     parser.add_argument("--ratio", type=float, default=0.5, help="Decimation ratio (0.05 - 0.95)")
+    parser.add_argument("--height-mm", type=float, default=None, help="Optional target Z height in mm for solid-extract")
     args = parser.parse_args()
 
     if args.command == "check":
@@ -598,7 +794,8 @@ def main() -> None:
     elif args.command == "remesh":
         output = out_file or f"{stem}_remeshed{out_ext}"
         bc = 0.0 if args.bed_cut is None else args.bed_cut
-        print(repair_and_remesh(in_file, output, voxel_size=args.voxel, bed_cut_mm=bc))
+        vx = 0.25 if args.voxel is None else args.voxel
+        print(repair_and_remesh(in_file, output, voxel_size=vx, bed_cut_mm=bc))
     elif args.command == "bed-cut":
         output = out_file or f"{stem}_bedcut{out_ext}"
         bc = 0.40 if args.bed_cut is None else args.bed_cut
@@ -609,6 +806,10 @@ def main() -> None:
     elif args.command == "decimate":
         output = out_file or f"{stem}_decimated{out_ext}"
         print(decimate_mesh(in_file, output, ratio=args.ratio))
+    elif args.command == "solid-extract":
+        output = out_file or f"{stem}_solid{out_ext}"
+        bc = 0.40 if args.bed_cut is None else args.bed_cut
+        print(json.dumps(solid_extract_mesh(in_file, output, target_height_mm=args.height_mm, pitch_mm=args.voxel, bed_cut_mm=bc), indent=2))
 
 
 if __name__ == "__main__":

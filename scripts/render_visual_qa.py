@@ -44,6 +44,7 @@ model_path = args[0]
 out_dir = args[1]
 model_name = args[2]
 printer_key = args[3] if len(args) > 3 else "p1s"
+preserve_bed_coords = (args[4].lower() == "true") if len(args) > 4 else False
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
@@ -80,10 +81,30 @@ mesh_objs = [o for o in bpy.data.objects if o.type == 'MESH']
 if not mesh_objs:
     raise RuntimeError("No mesh objects found in " + model_path)
 
+# Assign distinct matte AMS filament preview colors when multi-part .3mf/.glb has >=2 parts
+ams_palette = [
+    (0.86, 0.89, 0.93, 1.0),  # Slot 1: Warm Studio Ivory
+    (0.20, 0.56, 0.68, 1.0),  # Slot 2: Steel Teal
+    (0.85, 0.44, 0.22, 1.0),  # Slot 3: Terracotta Amber
+    (0.36, 0.66, 0.42, 1.0),  # Slot 4: Sage Green
+    (0.64, 0.42, 0.72, 1.0),  # Slot 5: Muted Plum
+    (0.84, 0.72, 0.26, 1.0),  # Slot 6: Ochre Yellow
+]
+multi_part_colored = len(mesh_objs) > 1
+for idx_o, o in enumerate(mesh_objs):
+    pmat = bpy.data.materials.new(name=f"AMS_Part_{idx_o + 1}")
+    pbsdf = _ensure_node_tree(pmat).nodes.get("Principled BSDF")
+    if pbsdf:
+        pbsdf.inputs['Base Color'].default_value = ams_palette[idx_o % len(ams_palette)]
+        pbsdf.inputs['Roughness'].default_value = 0.34
+    o.data.materials.clear()
+    o.data.materials.append(pmat)
+
 bpy.ops.object.select_all(action='DESELECT')
 for o in mesh_objs:
     o.select_set(True)
 bpy.context.view_layer.objects.active = mesh_objs[0]
+bpy.ops.object.parent_clear(type='CLEAR_KEEP_TRANSFORM')
 if len(mesh_objs) > 1:
     bpy.ops.object.join()
 
@@ -114,10 +135,11 @@ vcol_node.layer_name = "OverhangCol"
 nt.links.new(vcol_node.outputs["Color"], bsdf_h.inputs["Base Color"])
 bsdf_h.inputs["Roughness"].default_value = 0.45
 
-obj.data.materials.clear()
-obj.data.materials.append(mat_body)
+if not multi_part_colored:
+    obj.data.materials.clear()
+    obj.data.materials.append(mat_body)
 
-# Compute bounding box & ground at Z=0, center XY
+# Compute real input bounding box BEFORE normalization (M09: preserve actual bed placement in Panel 1!)
 verts_world = [obj.matrix_world @ v.co for v in obj.data.vertices]
 min_x, max_x = min(v.x for v in verts_world), max(v.x for v in verts_world)
 min_y, max_y = min(v.y for v in verts_world), max(v.y for v in verts_world)
@@ -125,13 +147,22 @@ min_z, max_z = min(v.z for v in verts_world), max(v.z for v in verts_world)
 
 cx = (min_x + max_x) / 2.0
 cy = (min_y + max_y) / 2.0
-obj.location = (-cx, -cy, -min_z)
-bpy.ops.object.transform_apply(location=True)
-
 size_x = max_x - min_x
 size_y = max_y - min_y
 size_z = max_z - min_z
 max_dim = max(size_x, size_y, size_z, 24.0)
+
+if preserve_bed_coords:
+    # 3MF coordinates live in [0..256] x [0..256] bed space -> shift ONLY by (-128, -128, 0) so bed center is (0,0)
+    # while keeping exact XY offset from cutter/aux zones AND exact Z offset (floating parts stay visibly floating!)
+    obj.location = (-128.0, -128.0, 0.0)
+    bpy.ops.object.transform_apply(location=True)
+    p1_cx, p1_cy, p1_z_mid = cx - 128.0, cy - 128.0, (min_z + max_z) * 0.5
+else:
+    # Standalone STL/STEP: center XY on bed, preserve non-zero min_z so floating models are visible in Panel 1
+    obj.location = (-cx, -cy, 0.0)
+    bpy.ops.object.transform_apply(location=True)
+    p1_cx, p1_cy, p1_z_mid = 0.0, 0.0, (min_z + max_z) * 0.5
 
 # Build Plate: Bambu Textured PEI (256 x 256 mm) + 18x28mm Front-Left Cutter Exclusion Zone
 bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, -1.0))
@@ -194,9 +225,19 @@ def do_render(filename):
 
 dist = max_dim * 2.15
 
-# 1. Perspective (Isometric on PEI Plate)
-cam.location = (dist * 0.88, -dist * 0.98, size_z * 0.45 + dist * 0.65)
+# 1. Perspective (Actual Bed Placement on 256x256 PEI Plate — preserves true XY offset & Z height!)
+p1_dist = max(dist, 340.0 if preserve_bed_coords else dist)
+target.location = (0.0, 0.0, max(0.0, p1_z_mid * 0.5)) if preserve_bed_coords else (p1_cx, p1_cy, p1_z_mid)
+cam.location = (p1_dist * 0.88, -p1_dist * 0.98, max(0.0, p1_z_mid) + p1_dist * 0.68)
 do_render(f"{model_name}_v1_persp.png")
+
+# Normalize object to centered Z=0 for close-up inspection views (Panels 2-6)
+if preserve_bed_coords:
+    obj.location = (-(cx - 128.0), -(cy - 128.0), -min_z)
+else:
+    obj.location = (0.0, 0.0, -min_z)
+bpy.ops.object.transform_apply(location=True)
+target.location = (0, 0, size_z * 0.45)
 
 # 2. Front Elevation
 cam.location = (0, -dist * 1.35, size_z * 0.48)
@@ -246,7 +287,10 @@ loop_rgba = np.repeat(poly_rgba, p_loop_tot, axis=0)
 if len(loop_rgba) == n_loops:
     col_attr.data.foreach_set("color", loop_rgba.ravel())
 
-obj.data.materials[0] = mat_heat
+obj.data.materials.clear()
+obj.data.materials.append(mat_heat)
+if n_polys > 0:
+    obj.data.polygons.foreach_set("material_index", np.zeros(n_polys, dtype=np.int32))
 bot_sun.hide_render = False
 bot_sun.data.energy = 2.0
 target.location = (0, 0, size_z * 0.40)
@@ -307,7 +351,13 @@ do_render(f"{model_name}_v5_cutaway.png")
 """
 
 
-def render_multiview(model_file: str, output_dir: str = None, keep_individual: bool = False, printer: str = None) -> dict:
+def render_multiview(
+    model_file: str,
+    output_dir: str = None,
+    keep_individual: bool = False,
+    printer: str = None,
+    bed_coords: str = "auto",
+) -> dict:
     from printer_profiles import normalize_printer_key
 
     if not os.path.isfile(BLENDER_EXE):
@@ -323,15 +373,17 @@ def render_multiview(model_file: str, output_dir: str = None, keep_individual: b
     out_dir_p.mkdir(parents=True, exist_ok=True)
 
     temp_stl = None
+    placement_bounds_mm = None
+    preserve_bed_coords = False
     v1_label = (
-        "1. PERSPECTIVE (X2D 256x256 + 20.5mm AUX STRIP)"
+        "1. BED PLACEMENT (X2D 256x256 + 20.5mm AUX)"
         if printer_key == "x2d"
-        else "1. PERSPECTIVE (256x256 PEI + 18x28 CUTTER)"
+        else "1. BED PLACEMENT (256x256 PEI + 18x28 CUTTER)"
     )
     view_files = [
         (v1_label, out_dir_p / f"{model_name}_v1_persp.png"),
-        ("2. FRONT ELEVATION", out_dir_p / f"{model_name}_v2_front.png"),
-        ("3. SIDE PROFILE", out_dir_p / f"{model_name}_v3_side.png"),
+        ("2. FRONT ELEVATION (NORMALIZED)", out_dir_p / f"{model_name}_v2_front.png"),
+        ("3. SIDE PROFILE (NORMALIZED)", out_dir_p / f"{model_name}_v3_side.png"),
         ("4. BED CONTACT FOOTPRINT (Z=0)", out_dir_p / f"{model_name}_v4_bottom.png"),
         ("5. AXIAL SECTION CUTAWAY (CAVITIES)", out_dir_p / f"{model_name}_v5_cutaway.png"),
         ("6. OVERHANG HEATMAP (GREEN<=45 / RED>60)", out_dir_p / f"{model_name}_v6_heatmap.png"),
@@ -340,22 +392,72 @@ def render_multiview(model_file: str, output_dir: str = None, keep_individual: b
     try:
         render_input = model_path
         if model_path.suffix.lower() in (".3mf", ".step", ".stp"):
-            temp_stl = out_dir_p / f"{model_name}_{os.getpid()}_qa_temp.stl"
             if model_path.suffix.lower() in (".step", ".stp"):
+                temp_stl = out_dir_p / f"{model_name}_{os.getpid()}_qa_temp.stl"
                 from build123d import export_stl, import_step
 
                 shp = import_step(str(model_path))
                 export_stl(shp, str(temp_stl), tolerance=0.01, angular_tolerance=0.1)
             else:
+                import numpy as np
                 import trimesh
 
-                m = trimesh.load(str(model_path), force="mesh")
-                m.export(str(temp_stl))
+                loaded_sc = trimesh.load(str(model_path), force="scene")
+                b_arr = loaded_sc.bounds if getattr(loaded_sc, "bounds", None) is not None else None
+                if b_arr is not None:
+                    placement_bounds_mm = {
+                        "min_mm": [round(float(v), 2) for v in b_arr[0]],
+                        "max_mm": [round(float(v), 2) for v in b_arr[1]],
+                    }
+                    # Preserve plate-space [0..256] x [0..256] coords including small parts in the 18x28 cutter corner (M09)!
+                    if bed_coords == "plate":
+                        preserve_bed_coords = True
+                    elif bed_coords == "centered":
+                        preserve_bed_coords = False
+                    else:
+                        preserve_bed_coords = bool(
+                            b_arr[0][0] >= -0.5
+                            and b_arr[0][1] >= -0.5
+                            and b_arr[1][0] <= 256.5
+                            and b_arr[1][1] <= 256.5
+                        )
+                if isinstance(loaded_sc, trimesh.Scene) and len(loaded_sc.graph.nodes_geometry) > 1:
+                    # Preserve distinct parts for per-part AMS color coding in Panels 1-4 (GLB uses Y-up -> rotate -90 X)
+                    temp_stl = out_dir_p / f"{model_name}_{os.getpid()}_qa_temp.glb"
+                    sc_out = trimesh.Scene()
+                    rot_y = trimesh.transformations.rotation_matrix(np.radians(-90.0), [1.0, 0.0, 0.0])
+                    for idx_g, node_name in enumerate(loaded_sc.graph.nodes_geometry):
+                        mat_g, geom_name = loaded_sc.graph[node_name]
+                        geom = loaded_sc.geometry.get(geom_name)
+                        if isinstance(geom, trimesh.Trimesh) and len(geom.faces) > 0:
+                            gm = geom.copy()
+                            if mat_g is not None:
+                                gm.apply_transform(mat_g)
+                            gm.apply_transform(rot_y)
+                            sc_out.add_geometry(gm, node_name=f"ams_part_{idx_g + 1}")
+                    sc_out.export(str(temp_stl))
+                else:
+                    temp_stl = out_dir_p / f"{model_name}_{os.getpid()}_qa_temp.stl"
+                    m = loaded_sc.to_geometry() if isinstance(loaded_sc, trimesh.Scene) else loaded_sc
+                    m.export(str(temp_stl))
             render_input = temp_stl
+        else:
+            try:
+                import trimesh
+                m_raw = trimesh.load(str(model_path), force="scene")
+                if getattr(m_raw, "bounds", None) is not None:
+                    placement_bounds_mm = {
+                        "min_mm": [round(float(v), 2) for v in m_raw.bounds[0]],
+                        "max_mm": [round(float(v), 2) for v in m_raw.bounds[1]],
+                    }
+            except Exception:
+                pass
 
         cmd = [
             BLENDER_EXE,
             "--background",
+            "--python-exit-code",
+            "1",
             "--python-expr",
             BLENDER_RENDER_SCRIPT,
             "--",
@@ -363,6 +465,7 @@ def render_multiview(model_file: str, output_dir: str = None, keep_individual: b
             str(out_dir_p),
             model_name,
             printer_key,
+            "true" if preserve_bed_coords else "false",
         ]
 
         print(f"[*] Rendering 6-view Studio & Cavity QA Sheet for '{model_name}'...")
@@ -400,20 +503,25 @@ def render_multiview(model_file: str, output_dir: str = None, keep_individual: b
                     p.unlink(missing_ok=True)
 
     print(f"[+] 6-View Studio & Cavity QA Sheet ready: {sheet_path}")
-    return {"sheet_path": str(sheet_path)}
+    return {
+        "sheet_path": str(sheet_path),
+        "preserve_bed_coords": preserve_bed_coords,
+        "placement_bounds_mm": placement_bounds_mm,
+    }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="6-View Studio & Cavity QA Renderer (Bambu Lab P1S)")
+    parser = argparse.ArgumentParser(description="6-View Studio & Cavity QA Renderer (P1S / X2D)")
     parser.add_argument("model", help="Path to .stl / .3mf / .step / .obj / .glb")
     parser.add_argument("out_pos", nargs="?", default=None, help="Optional positional output directory")
     parser.add_argument("--out", dest="out_opt", help="Output directory for QA sheet", default=None)
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer bed overlay ('p1s' or 'x2d')")
     parser.add_argument("--keep-views", action="store_true", help="Keep individual tile PNGs")
     args = parser.parse_args()
 
     out_dir = args.out_opt or args.out_pos
     try:
-        res = render_multiview(args.model, out_dir, keep_individual=args.keep_views, printer="p1s")
+        res = render_multiview(args.model, out_dir, keep_individual=args.keep_views, printer=args.printer)
         print(f"QA Sheet: {res['sheet_path']}")
     except Exception as exc:
         print(f"[X] QA render error: {exc}", file=sys.stderr)

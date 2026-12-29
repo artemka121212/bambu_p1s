@@ -57,7 +57,7 @@ def score_candidate_fast(
     has_cutter_zone: bool = True,
 ) -> dict:
     """
-    Vectorized orientation scorer evaluating Bambu Lab P1S printable envelope,
+    Vectorized orientation scorer evaluating printer printable envelope (P1S or X2D),
     strict bed contact, CoG stability, overhang area (-sin(deg)), and CoreXY slenderness.
     """
     rot_v = vertices @ R.T
@@ -158,7 +158,7 @@ def find_optimal_orientation(
 ) -> dict:
     """
     Finds optimal orientation while respecting functional hollow containers, flat pedestals,
-    Bambu Lab P1S build envelope, and CoG tipping stability.
+    target printer build envelope (P1S or X2D single/dual nozzle), and CoG tipping stability.
     """
     printer_key = normalize_printer_key(printer)
     spec = get_printer_spec(printer_key)
@@ -327,9 +327,11 @@ def auto_orient_and_save(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Smart Auto-Orienter for Bambu Lab P1S")
+    parser = argparse.ArgumentParser(description="Smart Auto-Orienter for Bambu Lab P1S / X2D")
     parser.add_argument("input", help="Input .stl / .3mf / .obj")
     parser.add_argument("output", nargs="?", default=None, help="Optional output path (defaults to *_oriented.stl)")
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer ('p1s' or 'x2d')")
+    parser.add_argument("--dual-nozzle", action="store_true", help="Fit inside X2D dual-nozzle common zone")
     parser.add_argument("--mode", choices=["auto", "mechanical", "aesthetic"], default="auto")
     parser.add_argument("--lock-z", action="store_true", help="Lock Z axis (preserve container/thread vertical axis)")
     parser.add_argument("--in-place", action="store_true", help="Overwrite input file in place when output is omitted")
@@ -337,7 +339,7 @@ def main() -> None:
 
     out, _ = auto_orient_and_save(
         args.input, args.output, mode=args.mode, lock_z_axis=args.lock_z, in_place=args.in_place,
-        printer="p1s",
+        printer=args.printer, dual_nozzle=args.dual_nozzle,
     )
     print(f"[+] Oriented & grounded model saved to {out}")
 

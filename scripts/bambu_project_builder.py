@@ -18,14 +18,22 @@ Builds a single, zero-warning production .3mf project in output/:
 
 import argparse
 import json
+import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+
+try:
+    import spool_ledger
+except ImportError:
+    spool_ledger = None
 
 try:
     from dotenv import load_dotenv
@@ -49,9 +57,22 @@ P1S_START_GCODE_TEMPLATES = {
     "0.6": _BAMBU_MACHINE_PROFILES_DIR / "Bambu Lab P1S 0.6 nozzle template machine_start_gcode.json",
     "0.8": _BAMBU_MACHINE_PROFILES_DIR / "Bambu Lab P1S 0.8 nozzle template machine_start_gcode.json",
 }
+from printer_profiles import (
+    PROFILES_DIR as _CANONICAL_PROFILES_DIR,
+    discover_filament_profiles,
+    get_base_config_path,
+    get_envelope,
+    get_ledger_path,
+    get_printer_spec,
+    iter_profile_search_dirs,
+    normalize_printer_key,
+    resolve_system_filament_id,
+)
+
+PROFILES_DIR = _CANONICAL_PROFILES_DIR
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = REPO_ROOT / "output"
-PROFILES_DIR = REPO_ROOT / "profiles"
 BASE_P1S_CONFIG_PATH = PROFILES_DIR / "bambu_p1s_04_base_config.json"
 
 # Native Bambu Studio 2.9.2 C++ enum normalizers (verified against BambuStudio.dll)
@@ -81,10 +102,94 @@ IRONING_TYPE_MAP = {
 VALID_FUZZY_NOISE = ("classic", "perlin", "billow", "ridgedmulti", "voronoi")
 
 
+_WINDOWS_CRASH_CODES: dict[int, str] = {
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
+    0xC0000374: "STATUS_HEAP_CORRUPTION",
+    0xC00000FD: "STATUS_STACK_OVERFLOW",
+    0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
+    0xC0000094: "STATUS_INTEGER_DIVIDE_BY_ZERO",
+}
+
+
+def _format_exit_code(rc: int) -> str:
+    """Formats a subprocess exit code, decoding Windows NTSTATUS crash codes when applicable."""
+    u32 = int(rc) & 0xFFFFFFFF
+    name = _WINDOWS_CRASH_CODES.get(u32)
+    if name:
+        return f"{rc} (0x{u32:08X} {name})"
+    if u32 >= 0x80000000:
+        return f"{rc} (0x{u32:08X})"
+    return str(rc)
+
+
+def _format_slicer_failure(
+    exe_name: str,
+    rc: int,
+    stdout: str = "",
+    stderr: str = "",
+    partial_artifacts: list[str] | None = None,
+) -> str:
+    parts = [f"{exe_name} CLI exited with code {_format_exit_code(rc)}"]
+    err_tail = (stderr or "").strip()[-240:]
+    out_tail = (stdout or "").strip()[-240:]
+    if err_tail:
+        parts.append(f"stderr={err_tail!r}")
+    if out_tail:
+        parts.append(f"stdout={out_tail!r}")
+    if partial_artifacts:
+        parts.append(f"partial_artifacts={partial_artifacts}")
+    return ": ".join(parts[:2]) if len(parts) == 2 and not out_tail and not partial_artifacts else " | ".join(parts)
+
+
+def sanitize_x2d_change_filament_gcode(gcode: str, zero_flush: bool = False) -> str:
+    """
+    Guards against Bambu Studio 02.09.02.65's X2D bug where the [flush_length] placeholder
+    can evaluate to uninitialized memory (e.g. 4.48e+15 or >1e+60) on dual-extruder switches,
+    emitting corrupt M620.10 L<huge> / SYNC T<huge> G-code or triggering a stack buffer overrun
+    (0xC0000409 FAST_FAIL_STACK_COOKIE_CHECK_FAILURE) inside GCodeProcessor.cpp sprintf("%.2f").
+
+    - zero_flush=True (independent dual-nozzle X2D, 0 mm^3 cross-nozzle purge): substitutes exact 0.
+    - zero_flush=False (shared-nozzle multi-filament on X2D): bounds-clamps flush_length to [0, 1000] mm
+      (IEEE-754 NaN/Inf/negative/absurd uninitialized values all fall back safely to 0).
+    """
+    gc = str(gcode or "")
+    if not gc:
+        return gc
+    if zero_flush:
+        out = gc.replace("[flush_length]", "0")
+        out = re.sub(r"\{if\s+flush_length\s*>\s*41\.5\}", "{if 0 > 41.5}", out)
+        out = out.replace("{flush_length-41.5}", "0")
+        out = out.replace("{flush_length}", "0")
+        out = out.replace("{ceil(flush_length / 125) * 5}", "0")
+        return out
+
+    safe_expr = "{if flush_length >= 0 && flush_length <= 1000}{flush_length}{else}0{endif}"
+    # Single-pass substitution so newly inserted {flush_length} tokens are never double-wrapped!
+    repl_map = {
+        "[flush_length]": safe_expr,
+        "{flush_length-41.5}": "{if flush_length > 41.5 && flush_length <= 1000}{flush_length-41.5}{else}0{endif}",
+        "{flush_length}": safe_expr,
+        "{ceil(flush_length / 125) * 5}": "{if flush_length > 0 && flush_length <= 1000}{ceil(flush_length / 125) * 5}{else}0{endif}",
+    }
+    pat = re.compile(
+        r"\{if\s+flush_length\s*>\s*41\.5\}|\[flush_length\]|\{flush_length-41\.5\}|\{flush_length\}|\{ceil\(flush_length / 125\) \* 5\}"
+    )
+
+    def _sub(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok.startswith("{if"):
+            return "{if flush_length > 41.5 && flush_length <= 1000}"
+        return repl_map[tok]
+
+    return pat.sub(_sub, gc)
+
+
 def _run_slicer_cmd(cmd: list[str], timeout: int = 90) -> tuple[int, str, str, bool]:
     """Runs a slicer CLI subprocess and kills ONLY the spawned child PID on timeout (never global taskkill)."""
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -174,12 +279,7 @@ def build_custom_gcode_per_layer_xml(
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-from printer_profiles import (
-    get_base_config_path,
-    get_printer_spec,
-    normalize_printer_key,
-    resolve_system_filament_id,
-)
+# printer_profiles imported at top of module for wheel-safe PROFILES_DIR resolution
 
 
 def load_base_printer_config(printer: str = None) -> dict:
@@ -222,27 +322,16 @@ def set_bambu_cfg(cfg: dict, key: str, value, diff_set: set = None):
         diff_set.add(key)
 
 
+def _profile_dirs_to_scan() -> list[Path]:
+    override = PROFILES_DIR if PROFILES_DIR != _CANONICAL_PROFILES_DIR else None
+    return iter_profile_search_dirs(override_dir=override)
+
+
 def discover_material_choices() -> list[str]:
-    """Dynamically discovers all calibrated profiles/*.json stems and aliases."""
-    names = set(PROFILE_ALIASES.keys()) | set(PROFILE_ALIASES.values()) | {"auto"}
-    if PROFILES_DIR.exists():
-        for p in PROFILES_DIR.glob("*.json"):
-            stem = p.stem.lower()
-            if "base_config" in stem or "spools" in stem or "print_history" in stem:
-                continue
-            names.add(stem)
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    pid = str(data.get("preset_id", "")).strip().lower()
-                    if pid:
-                        names.add(pid)
-                    for alias in data.get("aliases", []) or []:
-                        a = str(alias).strip().lower()
-                        if a:
-                            names.add(a)
-            except Exception:
-                pass
+    """Dynamically discovers all calibrated profiles/*.json stems and aliases using the shared resolver (R4)."""
+    override = PROFILES_DIR if PROFILES_DIR != _CANONICAL_PROFILES_DIR else None
+    avail = discover_filament_profiles(override_dir=override)
+    names = set(PROFILE_ALIASES.keys()) | set(PROFILE_ALIASES.values()) | set(avail.keys()) | {"auto"}
     return sorted(names)
 
 
@@ -303,31 +392,30 @@ def apply_post_print_venting(end_gcode: str, vent_seconds: int, fan_pct: int = 7
 def load_filament_profile(preset_name: str, strict: bool = True) -> dict:
     query = (preset_name or "black_petg_hf_calibrated").lower().replace("-", "_").replace("+", "_plus").replace(" ", "_")
     mapped = PROFILE_ALIASES.get(query, query)
-    exact_path = PROFILES_DIR / f"{mapped}.json"
-    if exact_path.exists():
-        return json.loads(exact_path.read_text(encoding="utf-8"))
+    override = PROFILES_DIR if PROFILES_DIR != _CANONICAL_PROFILES_DIR else None
+    avail = discover_filament_profiles(override_dir=override)
 
-    # Match exact preset_id or JSON aliases first (e.g. petg_rapid_bs29, elegoo_petg_rapid)
-    candidates = []
-    for p in sorted(PROFILES_DIR.glob("*.json")):
-        stem = p.stem.lower()
-        if "base_config" in stem or "spools" in stem or "print_history" in stem:
-            continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        pid = str(data.get("preset_id", "")).strip().lower()
-        aliases = {str(a).strip().lower() for a in (data.get("aliases") or []) if str(a).strip()}
-        if mapped == pid or query == pid or mapped in aliases or query in aliases:
-            return data
-        candidates.append((stem, data))
+    # Exact stem, preset_id, or JSON alias match via shared precedence resolver (user overrides win! R4)
+    for key in (mapped, query):
+        hit = avail.get(key)
+        if hit is not None and hit.exists():
+            return json.loads(hit.read_text(encoding="utf-8"))
 
-    for stem, data in candidates:
-        if mapped in stem or query in stem:
-            return data
+    # Fallback substring match on unique profile stems in precedence order
+    seen_stems: set[str] = set()
+    for pdir in _profile_dirs_to_scan():
+        for p in sorted(pdir.glob("*.json")):
+            stem = p.stem.lower()
+            if stem in seen_stems or "base_config" in stem or "spools" in stem or "print_history" in stem:
+                continue
+            seen_stems.add(stem)
+            if mapped in stem or query in stem:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    continue
 
     if strict:
         available = ", ".join(discover_material_choices())
@@ -423,6 +511,30 @@ def _resolve_filament_meta(
         vol_speed = str(nz_cfg["max_volumetric_speed_mm3_s"])
     elif is_02 and is_petg:
         vol_speed = "1.8"
+    else:
+        vol_speed = str(vol_speed)
+
+    # Enforce target printer hardware thermal & volumetric limits after all profile overrides (M15)
+    spec_limits = get_printer_spec(printer_key)
+    max_bed_c = float(spec_limits.get("max_bed_temp_c", 100))
+    max_noz_c = float(spec_limits.get("max_nozzle_temp_c", 300))
+    max_flow_s = float(spec_limits.get("max_flow_mm3_s", 22.0))
+    for lbl, raw_v, lo, hi in (
+        ("bed_temp", bed_temp, 0.0, max_bed_c),
+        ("nozzle_first_layer", nozzle_init, 150.0, max_noz_c),
+        ("nozzle_other_layers", nozzle_other, 150.0, max_noz_c),
+        ("flow_ratio", flow_ratio, 0.5, 1.5),
+        ("max_volumetric_speed", vol_speed, 0.5, max_flow_s),
+    ):
+        try:
+            fv = float(raw_v)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Non-numeric filament setting '{lbl}'={raw_v!r} in profile '{material_name}'.") from exc
+        if not math.isfinite(fv) or fv < lo or fv > hi:
+            raise ValueError(
+                f"Filament setting '{lbl}'={fv} in profile '{material_name}' exceeds "
+                f"{spec_limits['display_name']} allowed range [{lo}, {hi}]."
+            )
 
     if "pressure_advance_k" in nz_cfg:
         default_pa = nz_cfg["pressure_advance_k"]
@@ -898,21 +1010,135 @@ def rewrite_3mf_project_settings(
         raise
 
 
+def _parse_expected_3mf_plate_ids(project_3mf: Path) -> tuple[list[int], list[str]]:
+    """
+    Reads declared plate IDs from Metadata/model_settings.config inside a .3mf (V04).
+    Returns (unique_sorted_ids, metadata_errors). Rejects malformed/duplicate/missing IDs explicitly.
+    """
+    try:
+        with zipfile.ZipFile(project_3mf, "r") as zf:
+            names = set(zf.namelist())
+            if "Metadata/model_settings.config" not in names:
+                return [], ["3MF missing Metadata/model_settings.config; cannot establish declared plate IDs"]
+            root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+            plates = root.findall("plate")
+            if not plates:
+                return [], ["Metadata/model_settings.config declares zero <plate> elements"]
+            raw_ids: list[int] = []
+            for idx_p, pl in enumerate(plates, start=1):
+                found_id = None
+                for md in pl.findall("metadata"):
+                    if md.attrib.get("key") == "plater_id":
+                        raw_v = str(md.attrib.get("value", "")).strip()
+                        if re.fullmatch(r"[1-9]\d*", raw_v):
+                            found_id = int(raw_v)
+                        else:
+                            return [], [f"Invalid plater_id {raw_v!r} on plate #{idx_p} in model_settings.config"]
+                        break
+                if found_id is None:
+                    return [], [f"Missing plater_id on plate #{idx_p} in model_settings.config"]
+                raw_ids.append(found_id)
+            if len(raw_ids) != len(set(raw_ids)):
+                return [], [f"Duplicate plater_id values in model_settings.config: {raw_ids}"]
+            return sorted(raw_ids), []
+    except zipfile.BadZipFile:
+        return [], [f"Invalid 3MF ZIP archive: {project_3mf.name}"]
+    except Exception as exc:
+        return [], [f"Failed to parse plate metadata in {project_3mf.name}: {exc}"]
+
+
+def _parse_orca_duration_seconds(raw_txt: str) -> float:
+    total = 0.0
+    for val, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", raw_txt.lower()):
+        v = float(val)
+        if unit == "d":
+            total += v * 86400.0
+        elif unit == "h":
+            total += v * 3600.0
+        elif unit == "m":
+            total += v * 60.0
+        elif unit == "s":
+            total += v
+    return total
+
+
+def _parse_orca_gcode_metrics(gcode_files: list[Path], expect_z_contouring: bool = False) -> dict:
+    """Extracts weight, time, layer height, walls, infill, and effective ZAA setting from OrcaSlicer G-code."""
+    used_g = 0.0
+    pred_sec = 0.0
+    lh = 0.0
+    walls = 0
+    infill_pct = 0.0
+    zaa_values: list[str] = []
+    per_plate_zaa: dict[str, str | None] = {}
+    for gf in gcode_files:
+        txt = gf.read_text(encoding="utf-8", errors="replace")
+        m_g = re.search(r";\s*filament used \[g\]\s*=\s*([^\r\n]+)", txt, re.IGNORECASE)
+        if m_g:
+            for num in re.findall(r"[0-9]+(?:\.[0-9]+)?", m_g.group(1)):
+                used_g += float(num)
+        m_t = re.search(r";\s*estimated printing time \(normal mode\)\s*=\s*([^\r\n]+)", txt, re.IGNORECASE)
+        if not m_t:
+            m_t = re.search(r";\s*total estimated time:\s*([^\r\n;]+)", txt, re.IGNORECASE)
+        if not m_t:
+            m_t = re.search(r";\s*model printing time:\s*([^\r\n;]+)", txt, re.IGNORECASE)
+        if m_t:
+            pred_sec += _parse_orca_duration_seconds(m_t.group(1))
+        if lh == 0.0:
+            m_lh = re.search(r";\s*layer_height\s*=\s*([0-9.]+)", txt, re.IGNORECASE)
+            if m_lh:
+                lh = float(m_lh.group(1))
+        if walls == 0:
+            m_w = re.search(r";\s*wall_loops\s*=\s*(\d+)", txt, re.IGNORECASE)
+            if m_w:
+                walls = int(m_w.group(1))
+        if infill_pct == 0.0:
+            m_inf = re.search(r";\s*sparse_infill_density\s*=\s*([0-9.]+)", txt, re.IGNORECASE)
+            if m_inf:
+                infill_pct = float(m_inf.group(1))
+        m_zaa = re.search(r";\s*(?:zaa_enabled|z_contouring)\s*=\s*([^\r\n]+)", txt, re.IGNORECASE)
+        if m_zaa:
+            val_z = m_zaa.group(1).strip()
+            zaa_values.append(val_z)
+            per_plate_zaa[gf.name] = val_z
+        else:
+            per_plate_zaa[gf.name] = None
+    zaa_failed_plates = [
+        pname for pname, val in per_plate_zaa.items()
+        if val is None or val.lower() not in ("1", "true", "yes")
+    ]
+    return {
+        "used_g": used_g,
+        "pred_sec": pred_sec,
+        "layer_height": lh,
+        "wall_loops": walls,
+        "infill_pct": infill_pct,
+        "zaa_values": zaa_values,
+        "per_plate_zaa": per_plate_zaa,
+        "zaa_failed_plates": zaa_failed_plates,
+        "zaa_effective": bool(per_plate_zaa) and len(zaa_failed_plates) == 0,
+        "expect_z_contouring": expect_z_contouring,
+    }
+
+
 def verify_slice_with_bambu_cli(
     project_3mf: Path,
     is_petg: bool = False,
     slicer_exe: Path = None,
     max_exhaust_pct: int | None = None,
     printer: str = "p1s",
+    expect_z_contouring: bool = False,
 ) -> dict:
     """
     Runs real headless Bambu Studio or OrcaSlicer slicing (--slice 0) into an auto-cleaned temp folder,
-    checks return_code == 0, ZERO warnings across ALL plates, runs gcode_inspector.py on EVERY sliced
-    plate G-code, and returns verified=False whenever warnings or G-code audit failures occur.
+    enforces a 1:1 bijection between expected plates and non-empty plate_*.gcode files, checks
+    return_code == 0, ZERO warnings across ALL plates, runs gcode_inspector.py on EVERY plate,
+    and returns verified=False whenever warnings, missing plates, or G-code audit failures occur.
     """
     exe = Path(slicer_exe) if slicer_exe else BAMBU_STUDIO_PATH
     if not exe.exists():
         return {"verified": False, "reason": f"Slicer executable not found: {exe}"}
+    is_orca = "orca" in exe.name.lower()
 
     with tempfile.TemporaryDirectory() as td:
         cmd = [str(exe), "--slice", "0", "--outputdir", td, str(project_3mf)]
@@ -920,73 +1146,203 @@ def verify_slice_with_bambu_cli(
         if timed_out:
             return {"verified": False, "reason": f"{exe.name} --slice 0 timed out after 90s"}
         rj_path = Path(td) / "result.json"
-        gcode_files = sorted(Path(td).glob("*.gcode"))
+        gcode_files = sorted(Path(td).glob("*.gcode"), key=lambda p: p.name)
+        strict_plate_re = re.compile(r"^plate_([1-9]\d*)\.gcode$")
+        gcode_by_plate: dict[int, Path] = {}
+        file_plate_ids: list[int] = []
+        file_integrity_errors: list[str] = []
+        for gf in gcode_files:
+            m_pid = strict_plate_re.fullmatch(gf.name)
+            if not m_pid:
+                file_integrity_errors.append(
+                    f"unrecognized or non-canonical G-code filename '{gf.name}' (expected exact 'plate_<N>.gcode')"
+                )
+                continue
+            pid_f = int(m_pid.group(1))
+            if pid_f in gcode_by_plate:
+                file_integrity_errors.append(f"duplicate G-code file for plate {pid_f}: '{gf.name}'")
+                continue
+            gcode_by_plate[pid_f] = gf
+            file_plate_ids.append(pid_f)
         gcode_exists = len(gcode_files) > 0
 
-        if rc_proc != 0 or not rj_path.exists():
-            return {
-                "verified": False,
-                "return_code": rc_proc,
-                "reason": f"{exe.name} CLI exited with code {rc_proc}: {stderr.strip()[:240]}",
-            }
-
-        data = json.loads(rj_path.read_text(encoding="utf-8"))
-        rc = data.get("return_code", -1)
-        plates = data.get("sliced_plates", [])
-        if rc != 0 or not plates:
-            return {
-                "verified": False,
-                "return_code": rc,
-                "reason": data.get("error_string", "Unknown slicer error"),
-            }
-
-        warn_parts = []
+        warn_parts: list[str] = []
         used_g = 0.0
         pred_sec = 0.0
         bridge_s = 0.0
         overhang_s = 0.0
-        for idx_p, pl in enumerate(plates, start=1):
-            wm = (pl.get("warning_message") or "").strip()
-            if wm:
-                warn_parts.append(f"Plate {idx_p}: {wm}" if len(plates) > 1 else wm)
-            for f in pl.get("filaments", []):
-                used_g += float(f.get("total_used_g", 0.0))
-            pred_sec += float(
-                pl.get("total_predication")
-                or pl.get("total_prediction")
-                or pl.get("main_predication")
-                or 0.0
+        sliced_lh = 0.0
+        sliced_walls = 0
+        sliced_infill = 0.0
+        project_plate_ids, project_meta_errors = _parse_expected_3mf_plate_ids(project_3mf)
+        expected_plate_ids: list[int] = list(project_plate_ids)
+        plate_integrity_errors: list[str] = list(project_meta_errors) + list(file_integrity_errors)
+        plates_sliced = 0
+
+        if rj_path.exists():
+            if rc_proc != 0:
+                partial_files = sorted(p.name for p in Path(td).iterdir())
+                return {
+                    "verified": False,
+                    "return_code": rc_proc,
+                    "exit_code_hex": f"0x{(int(rc_proc) & 0xFFFFFFFF):08X}",
+                    "partial_artifacts": partial_files,
+                    "command": cmd,
+                    "reason": _format_slicer_failure(exe.name, rc_proc, _stdout, stderr, partial_files),
+                }
+            data = json.loads(rj_path.read_text(encoding="utf-8"))
+            rc = data.get("return_code", -1)
+            plates = data.get("sliced_plates", [])
+            if rc != 0 or not plates:
+                return {
+                    "verified": False,
+                    "return_code": rc,
+                    "reason": data.get("error_string", "Unknown slicer error"),
+                }
+            plates_sliced = len(plates)
+            sliced_lh = round(float(data.get("layer_height", 0.0)), 3)
+            sliced_walls = int(data.get("wall_loops", 0))
+            sliced_infill = round(float(data.get("sparse_infill_density", 0.0)), 1)
+            def _parse_strict_plate_int(val):
+                if isinstance(val, bool):
+                    return None
+                if isinstance(val, int):
+                    return val if val > 0 else None
+                if isinstance(val, str):
+                    s = val.strip()
+                    if re.fullmatch(r"[1-9]\d*", s):
+                        return int(s)
+                return None
+
+            reported_ids: list[int] = []
+            for idx_p, pl in enumerate(plates, start=1):
+                # Native Bambu Studio 2.9.2 writes 'id' (1-based); also accept legacy 'index' separately,
+                # rejecting non-integral values (e.g. 1.8, True) and conflicting id vs index (V04/R6).
+                has_id = "id" in pl and pl.get("id") is not None
+                has_index = "index" in pl and pl.get("index") is not None
+                if not has_id and not has_index:
+                    plate_integrity_errors.append(f"plate record #{idx_p} in result.json missing 'id'/'index'")
+                    continue
+                pid_id = _parse_strict_plate_int(pl.get("id")) if has_id else None
+                pid_index = _parse_strict_plate_int(pl.get("index")) if has_index else None
+                if has_id and pid_id is None:
+                    plate_integrity_errors.append(f"invalid plate 'id' {pl.get('id')!r} in result.json")
+                    continue
+                if has_index and pid_index is None:
+                    plate_integrity_errors.append(f"invalid plate 'index' {pl.get('index')!r} in result.json")
+                    continue
+                if has_id and has_index and pid_id != pid_index:
+                    plate_integrity_errors.append(
+                        f"conflicting plate 'id'={pid_id} and 'index'={pid_index} in result.json"
+                    )
+                    continue
+                pid = pid_id if pid_id is not None else pid_index
+                reported_ids.append(pid)
+                wm = (pl.get("warning_message") or "").strip()
+                if wm:
+                    warn_parts.append(f"Plate {pid}: {wm}" if len(plates) > 1 else wm)
+                for f in pl.get("filaments", []):
+                    used_g += float(f.get("total_used_g", 0.0))
+                pred_sec += float(
+                    pl.get("total_predication")
+                    or pl.get("total_prediction")
+                    or pl.get("main_predication")
+                    or 0.0
+                )
+                ft = pl.get("feature_type_times", {})
+                bridge_s += float(ft.get("Bridge", 0.0))
+                overhang_s += float(ft.get("Overhang wall", 0.0))
+
+            # Exact 3-way identity equality: project_plate_ids == reported_ids == file_plate_ids (H11/V04)!
+            if len(reported_ids) != len(set(reported_ids)):
+                plate_integrity_errors.append(f"duplicate plate indices in result.json: {reported_ids}")
+            if not project_meta_errors:
+                missing_in_report = sorted(set(project_plate_ids) - set(reported_ids))
+                extra_in_report = sorted(set(reported_ids) - set(project_plate_ids))
+                if missing_in_report:
+                    plate_integrity_errors.append(
+                        f"project plate(s) omitted from slicer result.json: {missing_in_report}"
+                    )
+                if extra_in_report:
+                    plate_integrity_errors.append(
+                        f"undeclared extra plate(s) in slicer result.json: {extra_in_report} (project declares {project_plate_ids})"
+                    )
+        elif is_orca and rc_proc == 0 and gcode_exists:
+            # OrcaSlicer 2.5+ writes plate_*.gcode directly without Bambu's result.json
+            plates_sliced = len(gcode_by_plate)
+            om = _parse_orca_gcode_metrics(
+                [gcode_by_plate[pid] for pid in sorted(gcode_by_plate)],
+                expect_z_contouring=expect_z_contouring,
             )
-            ft = pl.get("feature_type_times", {})
-            bridge_s += float(ft.get("Bridge", 0.0))
-            overhang_s += float(ft.get("Overhang wall", 0.0))
+            used_g = om["used_g"]
+            pred_sec = om["pred_sec"]
+            sliced_lh = round(float(om["layer_height"]), 3)
+            sliced_walls = int(om["wall_loops"])
+            sliced_infill = round(float(om["infill_pct"]), 1)
+            # Surface Orca stderr setting-substitution warnings explicitly
+            for sln in stderr.splitlines():
+                s_clean = sln.strip()
+                if s_clean.lower().startswith("warning:"):
+                    warn_parts.append(s_clean)
+            if expect_z_contouring and not om["zaa_effective"]:
+                warn_parts.append(
+                    f"OrcaSlicer did not activate Z-contouring on plate(s) {om['zaa_failed_plates']} "
+                    f"(per_plate_zaa={om['per_plate_zaa']})."
+                )
+        else:
+            partial_files = sorted(p.name for p in Path(td).iterdir())
+            return {
+                "verified": False,
+                "return_code": rc_proc,
+                "exit_code_hex": f"0x{(int(rc_proc) & 0xFFFFFFFF):08X}",
+                "partial_artifacts": partial_files,
+                "command": cmd,
+                "reason": _format_slicer_failure(exe.name, rc_proc, _stdout, stderr, partial_files),
+            }
+
+        # Strict exact filename/plate matching (never falls back to unnamed file count! V04)
+        missing_plates: list[str] = list(plate_integrity_errors)
+        ordered_targets: list[Path] = []
+        for pid in expected_plate_ids:
+            gf = gcode_by_plate.get(pid)
+            if gf is None or gf.stat().st_size == 0:
+                missing_plates.append(f"plate_{pid}.gcode")
+            else:
+                ordered_targets.append(gf)
+        extra_file_pids = sorted(set(file_plate_ids) - set(expected_plate_ids))
+        if extra_file_pids:
+            missing_plates.append(f"unexpected extra plate G-code file(s): {extra_file_pids}")
+
         warn_msg = " | ".join(warn_parts)
 
         gcode_audit = None
         plate_audits = []
-        audit_ok = True
-        if gcode_files:
-            for gf in gcode_files:
-                try:
-                    ga = inspect_gcode(str(gf), is_petg=is_petg, printer=printer)
-                    plate_audits.append(ga)
-                    if not ga.get("passed_gcode_audit", False):
-                        audit_ok = False
-                except Exception as ex:
-                    plate_audits.append({"error": str(ex), "passed_gcode_audit": False})
+        failing_plate_reasons: list[str] = []
+        audit_ok = (len(missing_plates) == 0) and (len(ordered_targets) > 0)
+        for gf in ordered_targets:
+            try:
+                ga = inspect_gcode(str(gf), is_petg=is_petg, printer=printer)
+                plate_audits.append(ga)
+                if not ga.get("passed_gcode_audit", False):
                     audit_ok = False
+                    p_iss = "; ".join(str(x) for x in (ga.get("issues") or ["G-code audit failed"]))
+                    failing_plate_reasons.append(f"{gf.name}: {p_iss}")
+            except Exception as ex:
+                plate_audits.append({"file": gf.name, "error": str(ex), "passed_gcode_audit": False})
+                audit_ok = False
+                failing_plate_reasons.append(f"{gf.name}: {ex}")
+        if plate_audits:
             gcode_audit = plate_audits[0]
-        else:
-            audit_ok = False
 
-        verified = bool(gcode_exists and not warn_msg and audit_ok)
+        verified = bool(gcode_exists and not missing_plates and not warn_msg and audit_ok)
         reason = None
         if not verified:
-            if warn_msg:
+            if missing_plates:
+                reason = f"Incomplete slice output (missing/mismatched G-code): {', '.join(missing_plates)}"
+            elif warn_msg:
                 reason = f"Slicer warning: {warn_msg}"
-            elif not audit_ok:
-                issues = (gcode_audit or {}).get("issues") or [(gcode_audit or {}).get("error", "G-code audit failed")]
-                reason = f"G-code audit failed: {'; '.join(str(x) for x in issues)}"
+            elif failing_plate_reasons:
+                reason = f"G-code audit failed: {' | '.join(failing_plate_reasons)}"
             else:
                 reason = "No G-code file generated"
 
@@ -995,11 +1351,13 @@ def verify_slice_with_bambu_cli(
             "reason": reason,
             "slicer": exe.name,
             "gcode_generated": gcode_exists,
-            "plates_sliced": len(plates),
+            "plates_sliced": plates_sliced,
+            "expected_plates": expected_plate_ids,
+            "missing_plates": missing_plates,
             "warning_message": warn_msg,
-            "sliced_layer_height": round(float(data.get("layer_height", 0.0)), 3),
-            "sliced_wall_loops": int(data.get("wall_loops", 0)),
-            "sliced_infill_pct": round(float(data.get("sparse_infill_density", 0.0)), 1),
+            "sliced_layer_height": sliced_lh,
+            "sliced_wall_loops": sliced_walls,
+            "sliced_infill_pct": sliced_infill,
             "exact_weight_g": round(used_g, 2),
             "exact_time_min": round(pred_sec / 60.0, 1),
             "bridge_time_s": round(bridge_s, 1),
@@ -1099,11 +1457,28 @@ def build_bambu_project(
         out_3mf = out_req.resolve()
         work_out_dir = out_3mf.parent
         renders_dir = work_out_dir / "renders"
+        qa_identity = out_3mf.stem
     else:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        out_3mf = (OUTPUT_DIR / output_filename).resolve()
+        # Strip leading 'output/' if caller passed a repo-relative path like 'output/foo.3mf'
+        rel_out = Path(*out_req.parts[1:]) if (len(out_req.parts) >= 2 and out_req.parts[0].lower() == "output") else out_req
+        out_3mf = (OUTPUT_DIR / rel_out).resolve()
         work_out_dir = out_3mf.parent
-        renders_dir = OUTPUT_DIR / "renders"
+        # Preserve relative subfolders under OUTPUT_DIR/renders so Unicode/Cyrillic and
+        # space-vs-underscore folder names NEVER collide (V06/R3), while top-level outputs
+        # stay directly at output/renders/<name>_QA_SHEET.png.
+        try:
+            rel_under_out = out_3mf.relative_to(OUTPUT_DIR.resolve())
+        except ValueError:
+            renders_dir = work_out_dir / "renders"
+        else:
+            rel_parent = rel_under_out.parent
+            renders_dir = (
+                (OUTPUT_DIR / "renders" / rel_parent).resolve()
+                if rel_parent != Path(".")
+                else (OUTPUT_DIR / "renders")
+            )
+        qa_identity = out_3mf.stem
     work_out_dir.mkdir(parents=True, exist_ok=True)
     model_name = out_3mf.stem
 
@@ -1111,18 +1486,32 @@ def build_bambu_project(
     if not base_p1s_cfg:
         raise RuntimeError(f"Base {printer_spec['display_name']} config missing or empty: {get_base_config_path(printer_key)}")
 
-    print(f"\n=======================================================")
+    print("\n=======================================================")
     print(f"[*] MASTER SLICER ({slicer_exe.name} | {printer_spec['display_name']}): '{output_filename}'")
-    print(f"=======================================================")
+    print("=======================================================")
 
     # 1. DFM & Cavity Audit + Smooth Tessellation (<=245k faces) + Cavity-Safe Surgical Healing
+    # Use a unique sibling staging directory so existing good output .3mf is NEVER deleted on failure (M06)!
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".stage_{model_name}_", dir=str(work_out_dir)))
     prepared_inputs = []
     temp_files = []
-    stage1_3mf = work_out_dir / f"{model_name}_{os.getpid()}_stage1_temp.3mf"
+    stage1_3mf = staging_dir / f"{model_name}_stage1.3mf"
+    staged_out_3mf = staging_dir / f"{model_name}_staged.3mf"
     primary_dfm = None
     primary_mesh = None
     all_meshes = []
     all_dfms = []
+    slice_verification = {"verified": False}
+    release_passed = False
+    qa_res = {"sheet_path": None}
+    weight_g = 0.0
+    est_mins = 0.0
+    orient_info = {}
+    filament = None
+    primary_meta = None
+    proc_id = ""
+    slicing_plan = {}
+    is_petg = False
 
     try:
         for idx, p in enumerate(in_paths):
@@ -1133,7 +1522,7 @@ def build_bambu_project(
                 from OCP.BRepTools import BRepTools
                 import trimesh as _tm
                 shape = import_step(str(p))
-                tmp_stl = work_out_dir / f"{p.stem}_brep_{idx}_{os.getpid()}_temp.stl"
+                tmp_stl = staging_dir / f"{p.stem}_brep_{idx}_temp.stl"
                 for lin_tol, ang_tol in ((0.002, 0.025), (0.005, 0.045), (0.012, 0.10)):
                     BRepTools.Clean_s(shape.wrapped)
                     export_stl(shape, str(tmp_stl), tolerance=lin_tol, angular_tolerance=ang_tol)
@@ -1142,7 +1531,13 @@ def build_bambu_project(
                 audit_target = tmp_stl
                 temp_files.append(tmp_stl)
 
-            dfm_rep, m_obj = run_dfm_audit(str(audit_target), nozzle_mm=nozzle_mm, printer=printer_key, dual_nozzle=dual_zone)
+            dfm_rep, m_obj = run_dfm_audit(
+                str(audit_target),
+                nozzle_mm=nozzle_mm,
+                printer=printer_key,
+                dual_nozzle=dual_zone,
+                allow_multi_shell=bool(assemble_parts),
+            )
             if idx == 0:
                 primary_dfm = dfm_rep
                 primary_mesh = m_obj
@@ -1154,14 +1549,28 @@ def build_bambu_project(
                 )
 
             work_path = audit_target if is_step else p
-            if not is_step and (not dfm_rep["is_watertight"] or dfm_rep["topology"]["overlapping_unmerged_shells"]):
+            needs_heal = (
+                not is_step
+                and (
+                    not dfm_rep["is_watertight"]
+                    or dfm_rep["topology"]["overlapping_unmerged_shells"]
+                    or (not assemble_parts and dfm_rep["topology"]["shell_count"] > 1)
+                )
+            )
+            if needs_heal:
                 print(f"[*] Healing mesh topology safely via Surgical Heal (cavity-preserving): {p.name}")
                 from blender_mesh_tools import surgical_heal
-                healed_tmp = work_out_dir / f"{p.stem}_healed_{idx}_{os.getpid()}_temp.stl"
-                surgical_heal(str(p), str(healed_tmp))
+                healed_tmp = staging_dir / f"{p.stem}_healed_{idx}_temp.stl"
+                surgical_heal(str(p), str(healed_tmp), ground_z0=not assemble_parts)
                 work_path = healed_tmp
                 temp_files.append(healed_tmp)
-                dfm_rep, m_obj = run_dfm_audit(str(work_path), nozzle_mm=nozzle_mm, printer=printer_key, dual_nozzle=dual_zone)
+                dfm_rep, m_obj = run_dfm_audit(
+                    str(work_path),
+                    nozzle_mm=nozzle_mm,
+                    printer=printer_key,
+                    dual_nozzle=dual_zone,
+                    allow_multi_shell=bool(assemble_parts),
+                )
                 if idx == 0:
                     primary_dfm = dfm_rep
                     primary_mesh = m_obj
@@ -1198,6 +1607,8 @@ def build_bambu_project(
                 plan["initial_layer_height"] = f"{min(raw_init, max_lh):.2f}"
             if supports_policy == "on" or dual_support_interface:
                 plan["enable_support"] = 1
+                if not agg_dfm["cavities"]["has_internal_cavity"] and plan.get("mode_key") == "AESTHETIC_HQ":
+                    plan["support_on_build_plate_only"] = 0
             elif supports_policy == "off":
                 plan["enable_support"] = 0
             return plan
@@ -1222,41 +1633,122 @@ def build_bambu_project(
         else:
             mode_key = "PRECISION_FIT" if agg_dfm["cavities"]["has_internal_cavity"] else "MECHANICAL_STRENGTH"
 
-        # Offline AMS slot numbering for multi-slot / --dual builds
+        # Query Live AMS Slots BEFORE resolving filaments if --ams-slot or --ams-slots is provided
         requested_slots = ams_slots if ams_slots else ([ams_slot] if ams_slot else [])
         ams_slot_map = {}
-        primary_ams = None
+        if requested_slots:
+            try:
+                from bambu_p1s_client import BambuP1SClient
+                client = BambuP1SClient(printer=printer_key)
+                summary = client.get_formatted_summary()
+                for s in summary.get("ams_slots", []):
+                    if s.get("slot") in requested_slots:
+                        ams_slot_map[int(s["slot"])] = s
+                        print(
+                            f"[*] Live AMS Slot {s['slot']} synced: {s['material']} "
+                            f"({s['color_hex']}, Hum={summary.get('ams_humidity')}/5 {summary.get('ams_humidity_grade')})"
+                        )
+                for w in summary.get("warnings", []):
+                    print(f"    [!] AMS Telemetry Warning: {w}")
+            except Exception as ex:
+                print(f"[!] Note: Live AMS telemetry unreachable ({ex}); using local profile '{material_name}'.")
+
+        ledger_path = get_ledger_path(printer_key)
+        primary_ams = ams_slot_map.get(requested_slots[0]) if requested_slots else None
+        primary_ledger = spool_ledger.get_slot(requested_slots[0], path=ledger_path) if (spool_ledger and requested_slots) else None
         if material_name == "auto":
-            material_name = "petg_rapid_black_bs29_v2"
+            if primary_ledger and primary_ledger.get("profile"):
+                material_name = primary_ledger["profile"]
+                print(f"[*] Spool Ledger Auto-Profile (Slot {requested_slots[0]}): '{material_name}'")
+            elif primary_ams and "PLA" in primary_ams["material"].upper():
+                material_name = "bambu_pla_basic"
+            else:
+                material_name = "petg_rapid_black_bs29_v2"
+        elif primary_ams:
+            if "PETG" in primary_ams["material"].upper() and "pla" in material_name.lower():
+                material_name = primary_ledger["profile"] if (primary_ledger and "petg" in str(primary_ledger.get("profile", "")).lower()) else "petg_rapid_black_bs29_v2"
+            elif "PLA" in primary_ams["material"].upper() and "petg" in material_name.lower():
+                material_name = primary_ledger["profile"] if (primary_ledger and "pla" in str(primary_ledger.get("profile", "")).lower()) else "bambu_pla_basic"
 
         slicing_plan = _apply_plan_overrides(
             resolve_slicing_parameters(mode_key, material_name, primary_mesh, agg_dfm, nozzle_mm=nozzle_mm),
             float(nozzle_mm),
         )
 
-        # 3. Smart Auto-Orientation (works on BOTH .stl/.3mf AND tessellated .step!)
+        # 3. Smart Auto-Orientation (Rigid assembly-preserving transform for assemble_parts=True! H08)
         package_inputs = []
         orient_info = {}
         orient_mode = "aesthetic" if mode_key == "AESTHETIC_HQ" else "mechanical"
         oriented_dfms = []
         oriented_meshes = []
+        expected_assembly_extents = None
 
-        for idx, (wp, _is_step) in enumerate(prepared_inputs):
+        if assemble_parts and len(prepared_inputs) > 1:
+            import numpy as _np
+            import trimesh as _tm
+            from auto_orienter import find_optimal_orientation
+
             if enable_auto_orient:
-                tmp_or = work_out_dir / f"{wp.stem}_orient_{idx}_{os.getpid()}_temp.stl"
-                _, o_res = auto_orient_and_save(str(wp), str(tmp_or), mode=orient_mode, lock_z_axis=lock_z_axis, printer=printer_key, dual_nozzle=dual_zone)
-                temp_files.append(tmp_or)
-                package_inputs.append(str(tmp_or))
-                o_dfm, o_mesh = run_dfm_audit(str(tmp_or), nozzle_mm=nozzle_mm, printer=printer_key, dual_nozzle=dual_zone)
-                oriented_dfms.append(o_dfm)
-                oriented_meshes.append(o_mesh)
-                if idx == 0:
-                    orient_info = {k: v for k, v in o_res.items() if k != "mesh"}
-                    primary_dfm, primary_mesh = o_dfm, o_mesh
+                # Compute ONE rigid transform for the entire assembly so relative offsets & Z stack stay exact!
+                combined_m = _tm.util.concatenate([m.copy() for m in all_meshes])
+                o_res = find_optimal_orientation(
+                    combined_m, mode=orient_mode, lock_z_axis=lock_z_axis, printer=printer_key, dual_nozzle=dual_zone
+                )
+                rot_mat = o_res["matrix"]
+                comb_rot = combined_m.copy()
+                comb_rot.apply_transform(rot_mat)
+                c_min = comb_rot.bounds[0]
+                c_max = comb_rot.bounds[1]
+                shift_vec = _np.array([-(c_min[0] + c_max[0]) * 0.5, -(c_min[1] + c_max[1]) * 0.5, -c_min[2]])
+                orient_info = {k: v for k, v in o_res.items() if k != "mesh"}
+                for idx, ((wp, _is_step), orig_m) in enumerate(zip(prepared_inputs, all_meshes)):
+                    part_m = orig_m.copy()
+                    part_m.apply_transform(rot_mat)
+                    part_m.apply_translation(shift_vec)
+                    tmp_or = staging_dir / f"{wp.stem}_rigid_{idx}_temp.stl"
+                    part_m.export(str(tmp_or))
+                    temp_files.append(tmp_or)
+                    package_inputs.append(str(tmp_or))
+                    o_dfm, o_mesh = run_dfm_audit(
+                        str(tmp_or), nozzle_mm=nozzle_mm, printer=printer_key, dual_nozzle=dual_zone, allow_multi_shell=True
+                    )
+                    oriented_dfms.append(o_dfm)
+                    oriented_meshes.append(o_mesh)
             else:
-                package_inputs.append(str(wp))
-                oriented_dfms.append(all_dfms[idx])
-                oriented_meshes.append(all_meshes[idx])
+                for idx, (wp, _is_step) in enumerate(prepared_inputs):
+                    package_inputs.append(str(wp))
+                    oriented_dfms.append(all_dfms[idx])
+                    oriented_meshes.append(all_meshes[idx])
+
+            comb_final = _tm.util.concatenate([m.copy() for m in oriented_meshes])
+            expected_assembly_extents = [float(x) for x in comb_final.extents]
+            primary_mesh = comb_final
+            primary_dfm = oriented_dfms[0]
+        else:
+            for idx, (wp, _is_step) in enumerate(prepared_inputs):
+                if enable_auto_orient:
+                    tmp_or = staging_dir / f"{wp.stem}_orient_{idx}_temp.stl"
+                    _, o_res = auto_orient_and_save(
+                        str(wp), str(tmp_or), mode=orient_mode, lock_z_axis=lock_z_axis, printer=printer_key, dual_nozzle=dual_zone
+                    )
+                    temp_files.append(tmp_or)
+                    package_inputs.append(str(tmp_or))
+                    o_dfm, o_mesh = run_dfm_audit(
+                        str(tmp_or),
+                        nozzle_mm=nozzle_mm,
+                        printer=printer_key,
+                        dual_nozzle=dual_zone,
+                        allow_multi_shell=bool(assemble_parts),
+                    )
+                    oriented_dfms.append(o_dfm)
+                    oriented_meshes.append(o_mesh)
+                    if idx == 0:
+                        orient_info = {k: v for k, v in o_res.items() if k != "mesh"}
+                        primary_dfm, primary_mesh = o_dfm, o_mesh
+                else:
+                    package_inputs.append(str(wp))
+                    oriented_dfms.append(all_dfms[idx])
+                    oriented_meshes.append(all_meshes[idx])
 
         if enable_auto_orient and oriented_dfms:
             agg_dfm = _aggregate_dfm(oriented_dfms)
@@ -1265,12 +1757,39 @@ def build_bambu_project(
                 float(nozzle_mm),
             )
 
-        print(f"[*] Engineering Mode:     {slicing_plan['mode_title']}")
-        print(f"[*] Filament / Nozzle:    {material_name} | {nozzle_mm:.1f} mm nozzle")
-        print(f"[*] Layer / Walls:        {slicing_plan['layer_height']} mm | {slicing_plan['wall_loops']} walls | {slicing_plan['infill_density']} {slicing_plan['infill_pattern']}")
-        print(f"[*] Supports / Brim:      Supports={'ON' if slicing_plan['enable_support'] else 'OFF (Self-Supporting)'} | Brim={slicing_plan['brim_type']}")
-        for note in slicing_plan["adaptive_notes"]:
-            print(f"    - {note}")
+        # Final Geometry DFM Gate BEFORE publishing (H10: carry EVERY DFM failure forward!)
+        geometry_issues: list[str] = []
+        if assemble_parts and len(oriented_dfms) > 1:
+            for idx_d, d_rep in enumerate(oriented_dfms, start=1):
+                for iss in (d_rep.get("issues") or []):
+                    low_iss = iss.lower()
+                    # Only elevated per-part Z=0 grounding (and explicitly allowed plugged cavity) may be waived per sub-part
+                    if "not grounded at z=0" in low_iss:
+                        continue
+                    if allow_plugged_cavity and "plugged cavity" in low_iss:
+                        continue
+                    geometry_issues.append(f"Part {idx_d} ({d_rep['file']}): {iss}")
+            # Validate combined assembled bounds & grounding
+            comb_min_z = float(primary_mesh.bounds[0][2])
+            max_x_env, max_y_env, max_z_env = get_envelope(printer_key, dual_nozzle=dual_zone)
+            if (
+                primary_mesh.extents[0] > max_x_env + 0.1
+                or primary_mesh.extents[1] > max_y_env + 0.1
+                or primary_mesh.extents[2] > max_z_env + 0.1
+            ):
+                geometry_issues.append(
+                    f"Assembled bounds {primary_mesh.extents.round(1).tolist()} exceed {printer_spec['display_name']} volume."
+                )
+            if abs(comb_min_z) > 0.25:
+                geometry_issues.append(f"Assembled model is not grounded at Z=0 (Zmin={comb_min_z:.3f} mm).")
+        else:
+            for d_rep in oriented_dfms:
+                eff_issues = [
+                    iss for iss in (d_rep.get("issues") or [])
+                    if not (allow_plugged_cavity and "PLUGGED CAVITY" in iss.upper())
+                ]
+                if eff_issues:
+                    geometry_issues.extend(f"{d_rep['file']}: {iss}" for iss in eff_issues)
 
         # 4. Build Schema-Safe Calibrated P1S Config (Single or Multi-Slot AMS / Dual Breakaway)
         cfg = dict(base_p1s_cfg)
@@ -1314,9 +1833,19 @@ def build_bambu_project(
             print(f"[*] Dual Breakaway Interface: Part={slot_metas[0]['mat_type']} (Slot 1) | Interface={slot_metas[1]['mat_type']} (Slot 2, {purge_lbl})")
         elif len(requested_slots) > 1:
             for s_idx in requested_slots[1:]:
+                s_ams = ams_slot_map.get(s_idx)
+                s_led = spool_ledger.get_slot(s_idx, path=ledger_path) if spool_ledger else None
+                s_mat = material_name
+                if s_led and s_led.get("profile"):
+                    s_mat = s_led["profile"]
+                elif s_ams:
+                    if "PETG" in s_ams["material"].upper():
+                        s_mat = "petg_rapid_black_bs29_v2"
+                    elif "PLA" in s_ams["material"].upper():
+                        s_mat = "bambu_pla_basic"
                 slot_metas.append(
                     _resolve_filament_meta(
-                        material_name, nozzle_mm, None, base_fsg_str,
+                        s_mat, nozzle_mm, s_ams, base_fsg_str,
                         printer=printer_key, chamber_temp_override=chamber_temp,
                     )
                 )
@@ -1349,6 +1878,7 @@ def build_bambu_project(
         is_08 = abs(nz_val - 0.8) < 0.05
 
         # Honor explicit profile layer height / initial layer height / elephant foot when user didn't pass --quality
+        requested_lh = slicing_plan["layer_height"]
         if not quality:
             if "layer_height_mm" in nz_cfg:
                 slicing_plan["layer_height"] = f"{float(nz_cfg['layer_height_mm']):.2f}"
@@ -1356,6 +1886,38 @@ def build_bambu_project(
                 slicing_plan["initial_layer_height"] = f"{float(nz_cfg['initial_layer_height_mm']):.2f}"
         if "elefant_foot_compensation_mm" in nz_cfg:
             slicing_plan["elefant_foot_compensation"] = str(nz_cfg["elefant_foot_compensation_mm"])
+
+        # Print resolved effective plan AFTER all profile overrides (L03)
+        lh_note = (
+            f"{slicing_plan['layer_height']} mm (profile override from {requested_lh} mm)"
+            if slicing_plan["layer_height"] != requested_lh
+            else f"{slicing_plan['layer_height']} mm"
+        )
+        print(f"[*] Engineering Mode:     {slicing_plan['mode_title']}")
+        print(f"[*] Filament / Nozzle:    {material_name} | {nozzle_mm:.1f} mm nozzle")
+        print(f"[*] Layer / Walls:        {lh_note} | {slicing_plan['wall_loops']} walls | {slicing_plan['infill_density']} {slicing_plan['infill_pattern']}")
+        print(f"[*] Supports / Brim:      Supports={'ON' if slicing_plan['enable_support'] else 'OFF (Self-Supporting)'} | Brim={slicing_plan['brim_type']}")
+        for note in slicing_plan["adaptive_notes"]:
+            print(f"    - {note}")
+
+        if geometry_issues:
+            reason_dfm = "; ".join(geometry_issues)
+            print(f"[X] BLOCKED BY FINAL DFM GATE: {reason_dfm}")
+            return {
+                "project_3mf": None,
+                "release_passed": False,
+                "printer": printer_key,
+                "qa_sheet": None,
+                "dfm_report": primary_dfm,
+                "geometry_issues": geometry_issues,
+                "slice_verification": {"verified": False, "reason": f"DFM gate failed: {reason_dfm}"},
+                "plan": slicing_plan,
+                "material": filament["name"],
+                "nozzle_mm": nozzle_mm,
+                "weight_g": 0.0,
+                "time_min": 0.0,
+                "orient_info": orient_info,
+            }
 
         # Machine, Exclusion Zone & Arc Fitting (P1S or X2D)
         cfg["bed_exclude_area"] = list(printer_spec["bed_exclude_area"])
@@ -1651,9 +2213,16 @@ def build_bambu_project(
             set_bambu_cfg(cfg, "fuzzy_skin_octaves", str(int(fuzzy_octaves)), proc_diff)
             set_bambu_cfg(cfg, "fuzzy_skin_persistence", str(fuzzy_persistence), proc_diff)
 
+        if slicer_key == "orca":
+            # OrcaSlicer 2.5+ expects 'ensure_all' instead of Bambu's 'enabled' enum (M07)
+            if str(cfg.get("ensure_vertical_shell_thickness", "")).lower() == "enabled":
+                set_bambu_cfg(cfg, "ensure_vertical_shell_thickness", "ensure_all", proc_diff)
+
         if z_contouring:
-            # Native OrcaSlicer 2.5+ Z-Contouring (ZAA) setting
+            # Native OrcaSlicer 2.5+ Z-Contouring / ZAA settings (write both keys for compatibility)
             set_bambu_cfg(cfg, "z_contouring", "1", proc_diff)
+            if slicer_key == "orca":
+                set_bambu_cfg(cfg, "zaa_enabled", "1", proc_diff)
 
         # Bambu Studio 2.9+ Surface Quality & Structural Features
         bs29_cfg = filament.get("bs29_features", {})
@@ -1742,6 +2311,21 @@ def build_bambu_project(
         if color_swaps and len(slot_metas) > 1:
             set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
 
+        # Bambu Studio 02.09.02.65 X2D multi-filament safety guards:
+        # 1) Prime tower MUST stay enabled on multi-filament X2D (enable_prime_tower=0 deterministically
+        #    crashes BambuStudio.dll+0x01d2273a with 0xC0000005 STATUS_ACCESS_VIOLATION in flush_plan).
+        # 2) Guard change_filament_gcode against uninitialized [flush_length] memory reads that either
+        #    emit corrupt M620.10 L<1e15> G-code or smash the stack (0xC0000409) in GCodeProcessor.cpp.
+        if is_x2d and len(slot_metas) > 1:
+            set_bambu_cfg(cfg, "enable_prime_tower", "1", proc_diff)
+            x2d_indep_dual = len(slot_metas) == 2 and cfg.get("filament_nozzle_map") == ["1", "2"]
+            raw_cf = cfg.get("change_filament_gcode", "")
+            if raw_cf:
+                safe_cf = sanitize_x2d_change_filament_gcode(raw_cf, zero_flush=x2d_indep_dual)
+                if safe_cf != raw_cf:
+                    cfg["change_filament_gcode"] = safe_cf
+                    mach_diff.add("change_filament_gcode")
+
         # Optional Fast-Start / Low-Poop Start G-code (P1S only; X2D uses native 2026 start template)
         if not is_x2d:
             if fast_start:
@@ -1826,7 +2410,7 @@ def build_bambu_project(
                 if m_band is not None and len(m_band.faces) > 0 and zhi < z_max:
                     m_band = _tm.intersections.slice_mesh_plane(m_band, plane_normal=[0, 0, -1], plane_origin=[0, 0, zhi], cap=True)
                 if m_band is not None and len(m_band.faces) > 0:
-                    b_path = work_out_dir / f"{model_name}_band_{b_idx}_{os.getpid()}_temp.stl"
+                    b_path = staging_dir / f"{model_name}_band_{b_idx}_temp.stl"
                     m_band.export(str(b_path))
                     temp_files.append(b_path)
                     band_paths.append(str(b_path))
@@ -1846,93 +2430,188 @@ def build_bambu_project(
 
         plater_label = f"N{nozzle_mm:.1f} h{slicing_plan['layer_height']} {slicing_plan['wall_loops']}W - {model_name}"
 
-        # 5. Native Slicer .3mf Packaging + Support-Aware 256x256 mm P1S Bed Arrangement
+        # 5. Native Slicer .3mf Packaging in isolated staging dir (never deletes existing good out_3mf! M06)
         print(f"[*] Packaging & arranging onto 256x256 mm {printer_spec['display_name']} PEI plate ({slicer_exe.name})...")
-        out_3mf.unlink(missing_ok=True)
-        stage1_3mf.unlink(missing_ok=True)
-
         cmd_s1 = [str(slicer_exe)]
         if assemble_parts:
             cmd_s1.append("--assemble")
         cmd_s1.extend(["--arrange", "1", "--export-3mf", str(stage1_3mf)] + package_inputs)
-        rc1, _so1, se1, to1 = _run_slicer_cmd(cmd_s1, timeout=90)
+        rc1, so1, se1, to1 = _run_slicer_cmd(cmd_s1, timeout=90)
         if to1:
             raise RuntimeError(f"Stage-1 packaging timed out after 90s ({slicer_exe.name})")
         if rc1 != 0 or not stage1_3mf.exists():
-            raise RuntimeError(f"Stage-1 packaging failed (exit {rc1}): {se1.strip()[:300]}")
+            raise RuntimeError(
+                f"Stage-1 packaging failed ({_format_slicer_failure(slicer_exe.name, rc1, so1, se1)}): cmd={cmd_s1}"
+            )
 
         rewrite_3mf_project_settings(
             stage1_3mf, stage1_3mf, cfg, plater_name=plater_label,
             object_extruders=object_extruders, part_extruders=part_extruders,
             custom_gcode_xml=custom_gcode_xml,
         )
-        cmd_s2 = [str(slicer_exe), "--arrange", "1", "--export-3mf", str(out_3mf), str(stage1_3mf)]
-        rc2, _so2, se2, to2 = _run_slicer_cmd(cmd_s2, timeout=90)
+        cmd_s2 = [str(slicer_exe), "--arrange", "1", "--export-3mf", str(staged_out_3mf), str(stage1_3mf)]
+        rc2, so2, se2, to2 = _run_slicer_cmd(cmd_s2, timeout=90)
         if to2:
             raise RuntimeError(f"Stage-2 arrangement timed out after 90s ({slicer_exe.name})")
-        if rc2 != 0 or not out_3mf.exists():
-            print(f"    [!] Stage-2 rearrange exited {rc2}; keeping Stage-1 .3mf ({se2.strip()[:120]})")
-            os.replace(stage1_3mf, out_3mf)
+        if rc2 != 0 or not staged_out_3mf.exists():
+            raise RuntimeError(
+                f"Stage-2 arrangement failed ({_format_slicer_failure(slicer_exe.name, rc2, so2, se2)}): cmd={cmd_s2}"
+            )
 
         rewrite_3mf_project_settings(
-            out_3mf, out_3mf, cfg, plater_name=plater_label,
+            staged_out_3mf, staged_out_3mf, cfg, plater_name=plater_label,
             object_extruders=object_extruders, part_extruders=part_extruders,
             custom_gcode_xml=custom_gcode_xml,
         )
-    finally:
-        stage1_3mf.unlink(missing_ok=True)
-        for tf in temp_files:
-            tf.unlink(missing_ok=True)
 
-    # 6. Real Post-Slice G-Code Verification + Deep G-Code Audit
-    slice_verification = {"verified": False}
-    if verify_slice:
-        print(f"[*] Running headless {slicer_exe.name} CLI slice verification (--slice 0)...")
-        slice_verification = verify_slice_with_bambu_cli(
-            out_3mf, is_petg=is_petg, slicer_exe=slicer_exe, printer=printer_key
-        )
-        if slice_verification.get("verified"):
-            weight_g = slice_verification["exact_weight_g"]
-            est_mins = slice_verification["exact_time_min"]
-            ga = slice_verification.get("gcode_audit") or {}
-            m900_str = f" | M900={ga.get('m900_pa_values')}" if ga.get("m900_pa_values") else ""
-            swaps_str = f" | Swaps={ga.get('filament_swaps')}" if ga.get("filament_swaps") else ""
-            print(
-                f"[+] CLI Slice Verified OK: {weight_g} g | {est_mins} min | "
-                f"Layer={slice_verification['sliced_layer_height']} mm | "
-                f"Walls={slice_verification['sliced_wall_loops']} | "
-                f"Infill={slice_verification['sliced_infill_pct']}%{m900_str}{swaps_str}"
+        # Verify assembled 3MF preserves expected multi-part extents after packaging (H08)
+        if expected_assembly_extents is not None:
+            import trimesh as _tm
+            reimp = _tm.load(str(staged_out_3mf), force="scene")
+            reimp_m = reimp.to_geometry() if isinstance(reimp, _tm.Scene) else reimp
+            if reimp_m is not None:
+                got_ext = sorted(float(x) for x in reimp_m.extents[:2]) + [float(reimp_m.extents[2])]
+                exp_ext = sorted(float(x) for x in expected_assembly_extents[:2]) + [float(expected_assembly_extents[2])]
+                if any(abs(g - e) > 0.75 for g, e in zip(got_ext, exp_ext)):
+                    raise RuntimeError(
+                        f"Assembly geometry integrity check failed after 3MF packaging: "
+                        f"expected extents ~{[round(x, 2) for x in exp_ext]} mm, "
+                        f"reimported {[round(x, 2) for x in got_ext]} mm."
+                    )
+
+        # 6. Real Post-Slice G-Code Verification + Deep G-Code Audit (on staged archive BEFORE promoting!)
+        if verify_slice:
+            print(f"[*] Running headless {slicer_exe.name} CLI slice verification (--slice 0)...")
+            slice_verification = verify_slice_with_bambu_cli(
+                staged_out_3mf,
+                is_petg=is_petg,
+                slicer_exe=slicer_exe,
+                printer=printer_key,
+                expect_z_contouring=bool(z_contouring and slicer_key == "orca"),
             )
-            for gw in ga.get("warnings", []):
-                print(f"    [!] G-Code Warning: {gw}")
+            if slice_verification.get("verified"):
+                weight_g = slice_verification["exact_weight_g"]
+                est_mins = slice_verification["exact_time_min"]
+                ga = slice_verification.get("gcode_audit") or {}
+                m900_str = f" | M900={ga.get('m900_pa_values')}" if ga.get("m900_pa_values") else ""
+                swaps_str = f" | Swaps={ga.get('filament_swaps')}" if ga.get("filament_swaps") else ""
+                print(
+                    f"[+] CLI Slice Verified OK: {weight_g} g | {est_mins} min | "
+                    f"Layer={slice_verification['sliced_layer_height']} mm | "
+                    f"Walls={slice_verification['sliced_wall_loops']} | "
+                    f"Infill={slice_verification['sliced_infill_pct']}%{m900_str}{swaps_str}"
+                )
+                for gw in ga.get("warnings", []):
+                    print(f"    [!] G-Code Warning: {gw}")
+            else:
+                print(f"[X] CLI Slice verification FAILED: {slice_verification.get('reason')}")
+                for pa in slice_verification.get("plate_audits") or []:
+                    for ge in pa.get("issues", []):
+                        print(f"    [X] G-Code Issue ({pa.get('file', 'plate')}): {ge}")
+
+        if not slice_verification.get("verified"):
+            vol_cm3 = sum(
+                (m.volume / 1000.0 if (m.is_watertight and m.volume > 0) else 30.0)
+                for m in oriented_meshes if m is not None
+            ) or 30.0
+            density = float(primary_meta["density_str"])
+            weight_g = round(vol_cm3 * density * (0.35 + (slicing_plan["wall_loops"] * 0.05)), 1)
+            est_mins = round((vol_cm3 * 1000.0 * 0.4 / float(primary_meta["vol_speed"])) / 60.0 + 8.0, 1)
+
+        if verify_slice and not slice_verification.get("verified"):
+            # Do NOT overwrite any existing good out_3mf on failed slice verification (M06/H10)!
+            release_passed = False
+            print(f"\n[X] BUILD FAILED — NOT PRODUCTION-READY ({printer_spec['display_name'].upper()}):")
+            print(f"    - Failure Reason: {slice_verification.get('reason')}")
+            print(f"    - Existing output preserved untouched: {out_3mf}")
+            print(f"    - Estimated Usage (UNVERIFIED): {weight_g} g | {est_mins} min\n")
+            return {
+                "project_3mf": None,
+                "release_passed": False,
+                "printer": printer_key,
+                "qa_sheet": None,
+                "dfm_report": primary_dfm,
+                "slice_verification": slice_verification,
+                "plan": slicing_plan,
+                "material": filament["name"],
+                "nozzle_mm": nozzle_mm,
+                "weight_g": weight_g,
+                "time_min": est_mins,
+                "orient_info": orient_info,
+            }
+
+        # 7. Render 6-View Studio & Cavity QA Sheet on staged archive, then atomically promote pair (M06/H10/V06)!
+        staged_qa_dir = staging_dir / "renders"
+        staged_qa_dir.mkdir(parents=True, exist_ok=True)
+        qa_tmp = render_multiview(str(staged_out_3mf), str(staged_qa_dir), printer=printer_key)
+        renders_dir.mkdir(parents=True, exist_ok=True)
+
+        is_draft = not verify_slice
+        # Never overwrite an existing released .3mf or its QA sheet with an unverified draft (H10/V06)!
+        if is_draft and out_3mf.exists():
+            target_3mf = out_3mf.with_name(f"{out_3mf.stem}.draft.3mf")
+            final_qa_path = renders_dir / f"{qa_identity}.draft_QA_SHEET.png"
+        elif is_draft:
+            target_3mf = out_3mf
+            final_qa_path = renders_dir / f"{qa_identity}.draft_QA_SHEET.png"
         else:
-            print(f"[X] CLI Slice verification FAILED: {slice_verification.get('reason')}")
-            ga = slice_verification.get("gcode_audit") or {}
-            for ge in ga.get("issues", []):
-                print(f"    [X] G-Code Issue: {ge}")
+            target_3mf = out_3mf
+            final_qa_path = renders_dir / f"{qa_identity}_QA_SHEET.png"
 
-    if not slice_verification.get("verified"):
-        vol_cm3 = sum(
-            (m.volume / 1000.0 if m.is_watertight else 30.0) for m in oriented_meshes if m is not None
-        ) or 30.0
-        density = float(primary_meta["density_str"])
-        weight_g = round(vol_cm3 * density * (0.35 + (slicing_plan["wall_loops"] * 0.05)), 1)
-        est_mins = round((vol_cm3 * 1000.0 * 0.4 / float(primary_meta["vol_speed"])) / 60.0 + 8.0, 1)
+        # Paired promotion with unique per-attempt rollback backup outside staging_dir (V06/R3):
+        # If QA promotion fails AND restoring the prior .3mf also fails, KEEP this attempt's backup
+        # on disk and NEVER overwrite or delete prior unresolved .rollback.*.bak files on retry!
+        backup_3mf = work_out_dir / f"{target_3mf.name}.rollback.{os.getpid()}.{uuid.uuid4().hex[:12]}.bak"
+        had_prev_3mf = target_3mf.exists()
+        if had_prev_3mf:
+            shutil.copy2(target_3mf, backup_3mf)
 
-    # 7. Render 6-View Studio & Cavity QA Sheet
-    qa_res = render_multiview(str(out_3mf), str(renders_dir), printer=printer_key)
+        os.replace(staged_out_3mf, target_3mf)
+        try:
+            os.replace(qa_tmp["sheet_path"], final_qa_path)
+        except Exception as qa_exc:
+            # Roll back .3mf so project and QA sheet stay synchronized!
+            try:
+                if had_prev_3mf and backup_3mf.exists():
+                    os.replace(backup_3mf, target_3mf)
+                else:
+                    target_3mf.unlink(missing_ok=True)
+            except Exception as rb_exc:
+                raise RuntimeError(
+                    f"Failed to promote QA sheet ({qa_exc}) AND failed to roll back prior 3MF ({rb_exc}). "
+                    f"Recover prior project from retained backup: {backup_3mf}"
+                ) from qa_exc
+            raise
+        else:
+            if backup_3mf.exists():
+                backup_3mf.unlink(missing_ok=True)
 
-    print(f"\n[+] PRODUCTION-READY {printer_spec['display_name'].upper()} PROJECT:")
-    print(f"    - Output .3mf:    {out_3mf}")
+        qa_res = {"sheet_path": str(final_qa_path), "placement_bounds_mm": qa_tmp.get("placement_bounds_mm")}
+        release_passed = bool(slice_verification.get("verified"))
+        draft_built = True
+        published_3mf = target_3mf
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    status_banner = (
+        f"[+] PRODUCTION-READY {printer_spec['display_name'].upper()} PROJECT:"
+        if release_passed
+        else f"[!] UNVERIFIED DRAFT {printer_spec['display_name'].upper()} PROJECT (slice verification skipped):"
+    )
+    print(f"\n{status_banner}")
+    print(f"    - Output .3mf:    {published_3mf}")
     print(f"    - Printer:        {printer_spec['display_name']} ({'Dual-Nozzle' if is_x2d else 'Single-Nozzle'})")
     print(f"    - Filament:       {filament['name']} (Bed {primary_meta['bed_temp']}C / Nozzle {primary_meta['nozzle_other']}C / Flow {primary_meta['flow_ratio']} / PA K={primary_meta['pa_k']})")
     print(f"    - Process:        {proc_id} ({slicing_plan['wall_loops']} walls, {slicing_plan['infill_density']} {slicing_plan['infill_pattern']})")
     print(f"    - Supports/Brim:  Supports={'ON' if slicing_plan['enable_support'] else 'OFF'} (BuildPlateOnly={slicing_plan['support_on_build_plate_only']}) | Brim={slicing_plan['brim_type']}")
-    print(f"    - Verified Usage: {weight_g} g | {est_mins} min ({'CLI G-code exact' if slice_verification.get('verified') else 'FAILED/estimated'})")
+    print(f"    - Usage:          {weight_g} g | {est_mins} min ({'CLI G-code verified' if release_passed else 'UNVERIFIED estimate'})")
     print(f"    - 6-View QA Card: {qa_res['sheet_path']}\n")
 
     return {
-        "project_3mf": str(out_3mf),
+        "project_3mf": str(published_3mf),
+        "release_passed": release_passed,
+        "is_draft": is_draft,
+        "draft_built": draft_built,
         "printer": printer_key,
         "qa_sheet": qa_res["sheet_path"],
         "dfm_report": primary_dfm,
@@ -1956,11 +2635,11 @@ def main():
         "--material",
         choices=discover_material_choices(),
         default="black_petg_hf_calibrated",
-        help="Calibrated profile name/alias from profiles/*.json",
+        help="Calibrated profile name/alias from profiles/*.json (or 'auto' to resolve from Spool Ledger / AMS)",
     )
     parser.add_argument("--nozzle", type=float, choices=[0.2, 0.4, 0.6, 0.8], default=0.4, help="P1S nozzle diameter in mm (0.2, 0.4, 0.6, or 0.8)")
     parser.add_argument("--quality", help="Override layer height (0.08, 0.12, 0.16, 0.20, 0.24)", default=None)
-    parser.add_argument("--ams-slot", type=int, choices=[1, 2, 3, 4], help="Primary AMS slot mapping (1-4)", default=None)
+    parser.add_argument("--ams-slot", type=int, choices=[1, 2, 3, 4], help="Sync primary filament from live AMS slot (1-4)", default=None)
     parser.add_argument("--ams-slots", nargs="+", type=int, choices=[1, 2, 3, 4], help="Multi-slot AMS mapping for multi-object/dual builds", default=None)
     parser.add_argument("--print-sequence", choices=["by-layer", "by-object"], default="by-layer")
     parser.add_argument("--supports", choices=["auto", "on", "off"], default="auto", help="Support generation policy (default: smart auto)")
@@ -2013,6 +2692,8 @@ def main():
     parser.add_argument("--vent-after", type=int, default=0, help="Post-print chamber exhaust venting duration in seconds (e.g. 180)")
     parser.add_argument("--slicer", choices=["bambu", "orca"], default="bambu", help="Slicer CLI engine ('bambu' = Bambu Studio 2.9.2, 'orca' = OrcaSlicer 2.5+)")
     parser.add_argument("--z-contouring", action="store_true", help="Enable native OrcaSlicer 2.5+ Z-Contouring (ZAA) for smooth shallow slopes")
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target Bambu Lab printer ('p1s' or 'x2d', default from DEFAULT_PRINTER in .env)")
+    parser.add_argument("--chamber-temp", type=int, default=None, help="Active chamber heater target °C on Bambu Lab X2D (0-65 °C; ignored on P1S)")
     args = parser.parse_args()
 
     parsed_swaps = None
@@ -2068,9 +2749,13 @@ def main():
         embed_wall_infill=args.embed_wall_infill,
         slicer=args.slicer,
         z_contouring=args.z_contouring,
-        printer="p1s",
+        printer=args.printer,
+        chamber_temp=args.chamber_temp,
     )
-    if not args.skip_slice_verify and not res["slice_verification"].get("verified", False):
+    if args.skip_slice_verify:
+        if not res.get("draft_built", False):
+            sys.exit(1)
+    elif not res.get("release_passed", False) or not res["slice_verification"].get("verified", False):
         sys.exit(1)
 
 

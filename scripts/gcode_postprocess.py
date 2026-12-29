@@ -24,6 +24,30 @@ from pathlib import Path
 
 E_TOKEN_RE = re.compile(r"\bE(-?[0-9]*\.?[0-9]+)")
 G_MOVE_RE = re.compile(r"^G([0123])\s+(.+)$")
+PLATE_MEMBER_RE = re.compile(r"^Metadata/plate_(\d+)\.gcode$")
+
+
+def _parse_plate_id(member: str) -> int | None:
+    m = PLATE_MEMBER_RE.match(member)
+    return int(m.group(1)) if m else None
+
+
+def _resolve_plate_pos(plates: list[tuple[str, list[str]]], plate_index: int, is_3mf: bool) -> int:
+    """Resolves exact numeric plate ID (never clamps or uses lexicographical position)."""
+    req_id = int(plate_index)
+    if req_id <= 0:
+        raise ValueError(f"Invalid plate_index {plate_index}: must be a positive integer >= 1.")
+    if not is_3mf:
+        if req_id != 1:
+            raise ValueError(f"Raw G-code file only supports plate_index=1 (requested {req_id}).")
+        return 0
+    matches = [i for i, (member, _lines) in enumerate(plates) if _parse_plate_id(member) == req_id]
+    if len(matches) > 1:
+        raise ValueError(f"Duplicate plate ID {req_id} found inside 3MF archive.")
+    if not matches:
+        avail = [_parse_plate_id(m) for m, _ in plates]
+        raise ValueError(f"Plate ID {req_id} not found in 3MF archive (available plate IDs: {avail}).")
+    return matches[0]
 
 
 def _load_gcode_source(input_path: Path) -> tuple[bool, list[tuple[str, list[str]]]]:
@@ -31,8 +55,8 @@ def _load_gcode_source(input_path: Path) -> tuple[bool, list[tuple[str, list[str
         plates = []
         with zipfile.ZipFile(input_path, "r") as zf:
             plate_names = sorted(
-                n for n in zf.namelist()
-                if n.startswith("Metadata/plate_") and n.endswith(".gcode")
+                (n for n in zf.namelist() if PLATE_MEMBER_RE.match(n)),
+                key=lambda n: (_parse_plate_id(n) or 0, n),
             )
             if not plate_names:
                 raise FileNotFoundError(f"No Metadata/plate_*.gcode found inside {input_path}")
@@ -50,6 +74,7 @@ def _write_gcode_output(
     output_path: Path,
     is_3mf: bool,
     processed_plates: list[tuple[str, list[str]]],
+    modified_members: set[str] | None = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not is_3mf:
@@ -66,6 +91,8 @@ def _write_gcode_output(
     plate_bytes = {}
     plate_md5 = {}
     for member, lines in processed_plates:
+        if modified_members is not None and member not in modified_members:
+            continue
         payload = ("\n".join(lines) + "\n").encode("utf-8")
         plate_bytes[member] = payload
         # Bambu Studio 2.9.2 writes UPPERCASE MD5 hex inside Metadata/plate_*.gcode.md5
@@ -106,33 +133,60 @@ def _parse_g_tokens(params: str) -> dict[str, float]:
 
 
 def _assert_relative_extrusion(lines: list[str], op_name: str) -> None:
-    """Rejects M82 absolute extrusion in geometry-modifying passes rather than corrupting E."""
+    """Rejects M82 absolute extrusion anywhere in the print body rather than corrupting E."""
     rel = True
+    in_body = False
     for raw in lines:
-        code = raw.split(";", 1)[0].strip().upper()
-        if code.startswith("M82"):
-            rel = False
-        elif code.startswith("M83"):
-            rel = True
-        elif raw.strip().lower().startswith("; change_layer"):
+        st = raw.strip()
+        low = st.lower()
+        if low.startswith("; change_layer") or low.startswith(";layer_change"):
+            in_body = True
             if not rel:
                 raise ValueError(
-                    f"{op_name} requires M83 relative extrusion (found M82 absolute extrusion before print body)."
+                    f"{op_name} requires M83 relative extrusion (found M82 absolute extrusion in print body)."
                 )
-            return
+            continue
+        if low in ("; machine_end_gcode_start", "; executable_block_end"):
+            in_body = False
+            continue
+        code = raw.split(";", 1)[0].strip().upper()
+        if not code:
+            continue
+        if re.match(r"^M82(?:\s|$)", code):
+            rel = False
+            if in_body:
+                raise ValueError(
+                    f"{op_name} requires M83 relative extrusion (found mid-print M82 absolute extrusion)."
+                )
+        elif re.match(r"^M83(?:\s|$)", code):
+            rel = True
+        elif in_body and not rel:
+            gm = G_MOVE_RE.match(code)
+            if gm and "E" in _parse_g_tokens(gm.group(2)):
+                raise ValueError(
+                    f"{op_name} requires M83 relative extrusion (found extruding move under M82)."
+                )
 
 
 def _linearize_extruding_arcs(lines: list[str], chord_mm: float = 0.5) -> tuple[list[str], int]:
     """
-    Converts extruding planar G2/G3 arcs (E > 0) into short G1 chords with exact proportional E,
-    while keeping non-extruding Spiral Lift Z-hop arcs untouched and maintaining accurate XY state.
+    Converts extruding planar & helical G2/G3 arcs (E > 0) into short G1 chords with exact
+    proportional E AND linearly interpolated Z (H06/V02), while keeping non-extruding Spiral Lift
+    Z-hop arcs untouched and keeping commanded modal Z separate from '; Z_HEIGHT:' comments.
     """
     out: list[str] = []
     cx = cy = 0.0
+    cmd_z: float | None = None
+    nominal_z: float | None = None
     converted = 0
     for ln in lines:
         st = ln.strip()
         if not st or st.startswith(";"):
+            if st.lower().startswith("; z_height:"):
+                try:
+                    nominal_z = float(st.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
             out.append(ln)
             continue
         code = st.split(";", 1)[0].strip()
@@ -144,9 +198,11 @@ def _linearize_extruding_arcs(lines: list[str], chord_mm: float = 0.5) -> tuple[
         toks = _parse_g_tokens(gm.group(2))
         nx = toks.get("X", cx)
         ny = toks.get("Y", cy)
+        has_z = "Z" in toks
+        eff_cz = cmd_z if cmd_z is not None else (nominal_z if nominal_z is not None else 0.0)
+        nz = toks["Z"] if has_z else eff_cz
         ne = toks.get("E", 0.0)
         nf = toks.get("F")
-        nz = toks.get("Z")
 
         if g_num in ("2", "3") and ne > 0.0 and ("I" in toks or "J" in toks) and "P" not in toks:
             i_off = toks.get("I", 0.0)
@@ -171,20 +227,33 @@ def _linearize_extruding_arcs(lines: list[str], chord_mm: float = 0.5) -> tuple[
                 n_seg = max(2, int(math.ceil(arc_len / max(chord_mm, 0.2))))
                 e_seg = ne / n_seg
                 f_str = f" F{int(round(nf))}" if nf is not None else ""
-                z_str = f" Z{nz:.3f}" if nz is not None else ""
+                dz_arc = nz - eff_cz
+                is_helical = has_z and abs(dz_arc) > 1e-6
                 for k in range(1, n_seg + 1):
+                    frac = k / n_seg
                     if k == n_seg:
-                        px, py = nx, ny
+                        px, py, pz = nx, ny, nz
                     else:
-                        ang = a0 + delta * (k / n_seg)
+                        ang = a0 + delta * frac
                         px = ax + r * math.cos(ang)
                         py = ay + r * math.sin(ang)
-                    out.append(f"G1 X{px:.3f} Y{py:.3f}{z_str if k == 1 else ''} E{e_seg:.5f}{f_str if k == 1 else ''}")
+                        pz = eff_cz + dz_arc * frac
+                    if is_helical:
+                        z_str = f" Z{pz:.3f}"
+                    elif has_z and k == 1:
+                        z_str = f" Z{nz:.3f}"
+                    else:
+                        z_str = ""
+                    out.append(f"G1 X{px:.3f} Y{py:.3f}{z_str} E{e_seg:.5f}{f_str if k == 1 else ''}")
                 cx, cy = nx, ny
+                if has_z:
+                    cmd_z = nz
                 converted += 1
                 continue
 
         cx, cy = nx, ny
+        if has_z:
+            cmd_z = nz
         out.append(ln)
     return out, converted
 
@@ -839,22 +908,38 @@ def apply_non_planar_ironing(
             processed.append((member, lines))
             continue
 
-        # Rasterize ALL part segments (excluding Support / Wipe tower / Brim / Skirt) into Z(x, y)
+        # Rasterize ALL deposited extrusions (including supports/wipe towers/brims) with real commanded
+        # modal XYZ into obstacle z_map (H05/V02); '; Z_HEIGHT:' comments ONLY act as fallback when no
+        # commanded Z has been observed yet!
         step = max(0.25, float(grid_step_mm))
         z_map: dict[tuple[int, int], float] = {}
         top_z_map: dict[tuple[int, int], float] = {}
         cx = cy = 0.0
+        cmd_z: float | None = None
+        nominal_z: float | None = None
+        for pln in preamble:
+            gm_p = G_MOVE_RE.match(pln.split(";", 1)[0].strip())
+            if gm_p:
+                tp = _parse_g_tokens(gm_p.group(2))
+                cx = tp.get("X", cx)
+                cy = tp.get("Y", cy)
+                if "Z" in tp:
+                    cmd_z = tp["Z"]
         for lyr in layers:
-            lz = lyr["z"]
-            if lz is None:
-                continue
+            if lyr["z"] is not None:
+                nominal_z = lyr["z"]
             in_top = False
             is_non_part = False
             for ln in lyr["lines"]:
                 st = ln.strip()
                 if st.startswith(";"):
                     low = st.lower()
-                    if low.startswith("; feature:"):
+                    if low.startswith("; z_height:"):
+                        try:
+                            nominal_z = float(st.split(":", 1)[1].strip())
+                        except ValueError:
+                            pass
+                    elif low.startswith("; feature:"):
                         in_top = "top surface" in low
                         is_non_part = any(k in low for k in ("support", "wipe tower", "brim", "skirt", "prime"))
                     continue
@@ -865,19 +950,26 @@ def apply_non_planar_ironing(
                 toks = _parse_g_tokens(gm.group(2))
                 nx = toks.get("X", cx)
                 ny = toks.get("Y", cy)
-                if gm.group(1) == "1" and toks.get("E", 0.0) > 0.0 and ("X" in toks or "Y" in toks) and not is_non_part:
-                    dist = math.hypot(nx - cx, ny - cy)
-                    n_seg = max(1, int(math.ceil(dist / step)))
+                has_z = "Z" in toks
+                eff_cz = cmd_z if cmd_z is not None else (nominal_z if nominal_z is not None else 0.0)
+                nz = toks["Z"] if has_z else eff_cz
+                if gm.group(1) == "1" and toks.get("E", 0.0) > 0.0 and ("X" in toks or "Y" in toks or has_z):
+                    dist_xy = math.hypot(nx - cx, ny - cy)
+                    dist_3d = math.hypot(dist_xy, nz - eff_cz)
+                    n_seg = max(1, int(math.ceil(dist_3d / step)))
                     for k in range(n_seg + 1):
                         t = k / n_seg
                         px = cx + (nx - cx) * t
                         py = cy + (ny - cy) * t
+                        pz = eff_cz + (nz - eff_cz) * t
                         key = (int(round(px / step)), int(round(py / step)))
-                        if key not in z_map or lz > z_map[key]:
-                            z_map[key] = lz
-                        if in_top and (key not in top_z_map or lz > top_z_map[key]):
-                            top_z_map[key] = lz
+                        if key not in z_map or pz > z_map[key]:
+                            z_map[key] = pz
+                        if in_top and not is_non_part and (key not in top_z_map or pz > top_z_map[key]):
+                            top_z_map[key] = pz
                 cx, cy = nx, ny
+                if has_z:
+                    cmd_z = nz
 
         if len(z_map) < 4 or not top_z_map:
             processed.append((member, lines))
@@ -887,6 +979,21 @@ def apply_non_planar_ironing(
         all_coords = np.asarray([[k[0] * step, k[1] * step] for k in all_keys], dtype=np.float64)
         all_zvals = np.asarray([z_map[k] for k in all_keys], dtype=np.float64)
         obs_tree = cKDTree(all_coords)
+
+        def _point_clears_obstacles(x_pt: float, y_pt: float, z_pt: float) -> bool:
+            near_idx = obs_tree.query_ball_point([x_pt, y_pt], float(nozzle_clearance_mm))
+            if not near_idx:
+                return True
+            pts_near = all_coords[near_idx]
+            dists = np.hypot(pts_near[:, 0] - x_pt, pts_near[:, 1] - y_pt)
+            dz_above = all_zvals[near_idx] - z_pt
+            # Direct cell above OR shroud cone intrusion
+            if np.any((dists <= step * 0.75) & (dz_above > 0.05)):
+                return False
+            mask = dists > 1e-6
+            if np.any(mask) and np.any(dz_above[mask] > dists[mask] * max_slope_tan + 0.15):
+                return False
+            return True
 
         safe_rows: dict[int, list[tuple[float, float, float]]] = {}
         for gx, gy in sorted(top_z_map.keys()):
@@ -902,20 +1009,18 @@ def apply_non_planar_ironing(
             if grad > max_slope_tan:
                 continue
             x0, y0 = gx * step, gy * step
-            near_idx = obs_tree.query_ball_point([x0, y0], float(nozzle_clearance_mm))
-            if near_idx:
-                pts_near = all_coords[near_idx]
-                dists = np.hypot(pts_near[:, 0] - x0, pts_near[:, 1] - y0)
-                mask = dists > 1e-6
-                if np.any(mask):
-                    dz_above = all_zvals[near_idx][mask] - z0
-                    if np.any(dz_above > dists[mask] * max_slope_tan + 0.15):
-                        continue
+            if not _point_clears_obstacles(x0, y0, z0):
+                continue
             row_idx = int(round(y0 / max(spacing_mm, 0.15)))
             safe_rows.setdefault(row_idx, []).append((x0, y0, z0))
 
         iron_lines: list[str] = []
         max_z = float(np.max(all_zvals))
+        safe_travel_z = max_z + 1.5
+        if safe_travel_z > 250.0 or (max_z + 2.0) > 250.0:
+            raise ValueError(
+                f"Non-planar ironing travel lift (Z={max_z + 2.0:.2f} mm) exceeds 250.0 mm usable Z envelope."
+            )
         feed = int(round(max(5.0, float(ironing_speed_mm_s)) * 60.0))
         # Accurate thin-film volumetric E: spacing * 0.05 mm film * flow / 2.4053 mm^2 (1.75 mm filament)
         e_per_mm = (max(0.10, float(spacing_mm)) * 0.05 * max(0.02, min(0.25, float(flow_ratio)))) / 2.4053
@@ -927,18 +1032,31 @@ def apply_non_planar_ironing(
             if len(pts) < 2:
                 continue
             x_s, y_s, z_s = pts[0]
-            iron_lines.append(f"G0 Z{min(250.0, max(max_z + 1.5, z_s + 1.5)):.3f} F6000")
+            iron_lines.append(f"G0 Z{max(safe_travel_z, z_s + 1.5):.3f} F6000")
             iron_lines.append(f"G0 X{x_s:.3f} Y{y_s:.3f} F9000")
             iron_lines.append(f"G1 Z{z_s:.3f} F1200")
             if retract > 0:
                 iron_lines.append(f"G1 E{retract:.3f} F2100 ; deretract for ironing pass")
-            px, py = x_s, y_s
+            px, py, pz_prev = x_s, y_s, z_s
             for nx, ny, nz in pts[1:]:
                 seg_d = math.hypot(nx - px, ny - py)
-                if seg_d > step * 2.5:
+                # Verify intermediate samples along the segment also clear obstacles (e.g. supports)
+                seg_clear = seg_d <= step * 2.5
+                if seg_clear and seg_d > step * 0.5:
+                    n_chk = max(2, int(math.ceil(seg_d / (step * 0.5))))
+                    for ck in range(1, n_chk):
+                        tf = ck / n_chk
+                        if not _point_clears_obstacles(
+                            px + (nx - px) * tf,
+                            py + (ny - py) * tf,
+                            pz_prev + (nz - pz_prev) * tf,
+                        ):
+                            seg_clear = False
+                            break
+                if not seg_clear:
                     if retract > 0:
                         iron_lines.append(f"G1 E-{retract:.3f} F2100 ; retract across ironing gap")
-                    iron_lines.append(f"G0 Z{min(250.0, max(max_z + 1.5, nz + 1.5)):.3f} F6000")
+                    iron_lines.append(f"G0 Z{max(safe_travel_z, nz + 1.5):.3f} F6000")
                     iron_lines.append(f"G0 X{nx:.3f} Y{ny:.3f} F9000")
                     iron_lines.append(f"G1 Z{nz:.3f} F1200")
                     if retract > 0:
@@ -946,7 +1064,7 @@ def apply_non_planar_ironing(
                 else:
                     iron_lines.append(f"G1 X{nx:.3f} Y{ny:.3f} Z{nz:.3f} E{seg_d * e_per_mm:.5f} F{feed}")
                     tot_points += 1
-                px, py = nx, ny
+                px, py, pz_prev = nx, ny, nz
             if retract > 0:
                 iron_lines.append(f"G1 E-{retract:.3f} F2100 ; retract after ironing row")
             tot_passes += 1
@@ -959,23 +1077,121 @@ def apply_non_planar_ironing(
         for lyr in layers:
             body.extend(lyr["lines"])
 
-        # CRITICAL FIX: Anchor strictly BEFORE '; MACHINE_END_GCODE_START' (never after M104 S0 / filament unload!)
-        insert_idx = None
-        for marker in ("; machine_end_gcode_start", "; filament_end_gcode", "; end gcode", "; executable_block_end"):
-            for bi in range(len(body) - 1, -1, -1):
-                if marker in body[bi].strip().lower():
-                    insert_idx = bi
-                    break
-            if insert_idx is not None:
+        # Establish the full executable print interval with strict shutdown & heater state tracking (H04/V01/R2):
+        # 1) Track irreversible machine-end markers across the ENTIRE body (never allow later layers/deposition).
+        # 2) Track hotend heater-off (M104/M109 S<150) vs reheat (M104/M109 S>=150); reject deposition while cold.
+        # 3) Allow mid-print tool-change '; filament_end_gcode_start' and temporary M104 S0 + M109/M104 reheat.
+        # 4) Anchor strictly AFTER the final deposited XY extrusion and BEFORE the first shutdown boundary.
+        irreversible_end_markers = {
+            "; machine_end_gcode_start",
+            "; executable_block_end",
+            "; end gcode",
+            "; end of print",
+        }
+        standalone_end_markers = irreversible_end_markers | {"; filament_end_gcode_start"}
+        shutdown_cmd_re = re.compile(
+            r"^(?:M140\s+S0(?:\.0+)?|M190\s+[SR]0(?:\.0+)?|M620\s+S255|M84|M18)(?:\s|$)",
+            re.IGNORECASE,
+        )
+        hotend_cmd_re = re.compile(
+            r"^M10[49](?:\s+(?:T\d+|B\d+|F\d+(?:\.\d+)?))*\s+[SR]([0-9]*\.?[0-9]+)(?:\s|$)",
+            re.IGNORECASE,
+        )
+
+        first_layer_idx = None
+        last_deposit_idx = None
+        saw_irreversible_end: tuple[int, str] | None = None
+        heater_off_at: int | None = None
+        hotend_shutdown_lines: set[int] = set()
+        tr_x = tr_y = 0.0
+        for bi, raw_ln in enumerate(body):
+            st_ln = raw_ln.strip()
+            low_ln = st_ln.lower()
+            if low_ln.startswith("; change_layer") or low_ln.startswith(";layer_change"):
+                if first_layer_idx is None:
+                    first_layer_idx = bi
+                elif saw_irreversible_end is not None:
+                    raise ValueError(
+                        f"Ambiguous toolpath in {member}: layer marker at line {bi + 1} "
+                        f"follows irreversible end marker '{saw_irreversible_end[1]}' at line {saw_irreversible_end[0] + 1}; "
+                        "refusing to insert ironing."
+                    )
+                continue
+            if first_layer_idx is None:
+                continue
+            if low_ln in irreversible_end_markers:
+                if saw_irreversible_end is None:
+                    saw_irreversible_end = (bi, st_ln)
+                continue
+            if not st_ln or st_ln.startswith(";"):
+                continue
+            code_ln = st_ln.split(";", 1)[0].strip()
+            m_ht = hotend_cmd_re.match(code_ln)
+            if m_ht:
+                target_c = float(m_ht.group(1))
+                if target_c < 150.0:
+                    hotend_shutdown_lines.add(bi)
+                    if heater_off_at is None:
+                        heater_off_at = bi
+                else:
+                    heater_off_at = None
+                continue
+            gm = G_MOVE_RE.match(code_ln)
+            if gm:
+                toks_d = _parse_g_tokens(gm.group(2))
+                nx_d = toks_d.get("X", tr_x)
+                ny_d = toks_d.get("Y", tr_y)
+                moved_xy = math.hypot(nx_d - tr_x, ny_d - tr_y) > 1e-6 or (
+                    gm.group(1) in ("2", "3") and ("I" in toks_d or "J" in toks_d)
+                )
+                if gm.group(1) in ("1", "2", "3") and toks_d.get("E", 0.0) > 0.0 and moved_xy:
+                    if saw_irreversible_end is not None:
+                        raise ValueError(
+                            f"Ambiguous toolpath in {member}: deposited XY extrusion at line {bi + 1} "
+                            f"follows irreversible end marker '{saw_irreversible_end[1]}' at line {saw_irreversible_end[0] + 1}; "
+                            "refusing to insert ironing."
+                        )
+                    if heater_off_at is not None:
+                        raise ValueError(
+                            f"Ambiguous toolpath in {member}: deposited XY extrusion at line {bi + 1} "
+                            f"follows unresolved hotend shutdown at line {heater_off_at + 1} without reheat; "
+                            "refusing to insert ironing."
+                        )
+                    last_deposit_idx = bi
+                tr_x, tr_y = nx_d, ny_d
+
+        if first_layer_idx is None:
+            raise ValueError(f"Cannot locate executable print layers in {member} for non-planar ironing.")
+        if last_deposit_idx is None:
+            raise ValueError(f"Cannot locate deposited print extrusion in {member} for non-planar ironing.")
+
+        # Search for final shutdown boundary strictly AFTER last_deposit_idx (before first heater-off or end marker)
+        shutdown_idx = None
+        for bi in range(last_deposit_idx + 1, len(body)):
+            st_ln = body[bi].strip()
+            low_ln = st_ln.lower()
+            if low_ln in standalone_end_markers:
+                shutdown_idx = bi
                 break
-        if insert_idx is None:
-            insert_idx = len(body)
+            code_ln = st_ln.split(";", 1)[0].strip()
+            # Reuse the exact same parsed hotend shutdown decisions as the deposition check above (R2).
+            if bi in hotend_shutdown_lines or (code_ln and shutdown_cmd_re.match(code_ln)):
+                shutdown_idx = bi
+                break
+
+        if shutdown_idx is None:
+            raise ValueError(
+                f"Ambiguous end-of-print section in {member}: no standalone end marker or shutdown command "
+                "found after final print deposition; refusing to append non-planar ironing."
+            )
+
+        insert_idx = shutdown_idx
 
         iron_block = [
             f"; NON_PLANAR_IRONING_APPLIED passes={tot_passes} max_slope_deg={max_slope_deg} spacing={spacing_mm} flow={flow_ratio}",
             "; FEATURE: Ironing",
             *iron_lines,
-            f"G0 Z{min(250.0, max_z + 2.0):.3f} F6000 ; safe lift after non-planar ironing",
+            f"G0 Z{max_z + 2.0:.3f} F6000 ; safe lift after non-planar ironing",
         ]
         out_lines = body[:insert_idx] + iron_block + body[insert_idx:]
         processed.append((member, out_lines))
@@ -1019,8 +1235,9 @@ def create_layer_rescue(
         dst = Path(output_path).resolve()
 
     is_3mf, plates = _load_gcode_source(src)
-    p_idx = max(0, min(len(plates) - 1, int(plate_index) - 1))
+    p_idx = _resolve_plate_pos(plates, plate_index, is_3mf)
     member, lines = plates[p_idx]
+    _assert_relative_extrusion(lines, "layer-rescue")
     preamble, layers = _split_lines_by_layer(lines)
     if not layers:
         raise ValueError("No '; CHANGE_LAYER' markers found in G-code.")
@@ -1128,12 +1345,13 @@ def create_layer_rescue(
 
     out_plates = list(plates)
     out_plates[p_idx] = (member, rescued_lines)
-    _write_gcode_output(src, dst, is_3mf, out_plates)
+    _write_gcode_output(src, dst, is_3mf, out_plates, modified_members={member})
     return {
         "operation": "layer-rescue",
         "input": str(src),
         "output": str(dst),
-        "plate_index": p_idx + 1,
+        "plate_index": int(plate_index),
+        "member": member,
         "requested_z_mm": resume_z_mm,
         "actual_resume_z_mm": actual_z,
         "resume_layer": target_idx + 1,
@@ -1160,9 +1378,14 @@ def inject_pause_gcode(
         dst = Path(output_path).resolve()
 
     is_3mf, plates = _load_gcode_source(src)
-    target_indices = [max(0, min(len(plates) - 1, plate_index - 1))] if plate_index is not None else list(range(len(plates)))
+    target_indices = (
+        [_resolve_plate_pos(plates, plate_index, is_3mf)]
+        if plate_index is not None
+        else list(range(len(plates)))
+    )
     out_plates = list(plates)
     injected_z = None
+    modified_members: list[str] = []
 
     for pi in target_indices:
         member, lines = plates[pi]
@@ -1188,15 +1411,19 @@ def inject_pause_gcode(
                     injected_z = plate_injected
             out_lines.extend(l_lines)
         out_plates[pi] = (member, out_lines)
+        if plate_injected is not None:
+            modified_members.append(member)
 
     if injected_z is None:
         raise ValueError(f"No layer found with Z >= {pause_z_mm:.2f} mm for pause injection.")
 
-    _write_gcode_output(src, dst, is_3mf, out_plates)
+    _write_gcode_output(src, dst, is_3mf, out_plates, modified_members=set(modified_members))
     return {
         "operation": "inject-pause",
         "input": str(src),
         "output": str(dst),
+        "plate_index": int(plate_index) if plate_index is not None else None,
+        "modified_members": modified_members,
         "requested_z_mm": pause_z_mm,
         "injected_z_mm": injected_z,
     }
@@ -1236,6 +1463,7 @@ def apply_fuzzy_band(
         tot_arcs += arcs_lin
 
         curr_x = curr_y = 0.0
+        cmd_z: float | None = None
         layer_z = 0.0
         in_outer_wall = False
         moves_fuzzified = 0
@@ -1265,6 +1493,9 @@ def apply_fuzzy_band(
             toks = _parse_g_tokens(gm.group(2))
             nx = toks.get("X", curr_x)
             ny = toks.get("Y", curr_y)
+            has_z = "Z" in toks
+            eff_cz = cmd_z if cmd_z is not None else layer_z
+            nz = toks["Z"] if has_z else eff_cz
             ne = toks.get("E", 0.0)
             nf = toks.get("F")
 
@@ -1277,6 +1508,7 @@ def apply_fuzzy_band(
             ):
                 dx = nx - curr_x
                 dy = ny - curr_y
+                dz_move = nz - eff_cz
                 dist = math.hypot(dx, dy)
                 if dist > 0.15:
                     n_seg = max(1, int(math.ceil(dist / max(point_dist_mm, 0.25))))
@@ -1297,15 +1529,20 @@ def apply_fuzzy_band(
                         else:
                             px, py = nx, ny
                         actual_len = math.hypot(px - prev_x, py - prev_y)
+                        z_str = f" Z{eff_cz + dz_move * t:.3f}" if has_z else ""
                         out_lines.append(
-                            f"G1 X{px:.3f} Y{py:.3f} E{actual_len * e_per_mm:.5f}{f_str if si == 1 else ''}"
+                            f"G1 X{px:.3f} Y{py:.3f}{z_str} E{actual_len * e_per_mm:.5f}{f_str if si == 1 else ''}"
                         )
                         prev_x, prev_y = px, py
                     moves_fuzzified += 1
                     curr_x, curr_y = nx, ny
+                    if has_z:
+                        cmd_z = nz
                     continue
 
             curr_x, curr_y = nx, ny
+            if has_z:
+                cmd_z = nz
             out_lines.append(ln)
 
         tot_moves += moves_fuzzified

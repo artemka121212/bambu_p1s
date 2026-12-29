@@ -1,6 +1,6 @@
-# Bambu Lab P1S — Multi-Agent 3D Engineering & Slicing Studio
+# Bambu Lab P1S / X2D — Multi-Agent 3D Engineering & Slicing Studio
 
-Autonomous CAD (`build123d`), cavity-safe `manifold3d` / Blender 5.2 mesh processing, DFM cavity validation, 2D/6-view visual QA, and CLI-verified Bambu Studio `2.9.2` (plus optional OrcaSlicer `2.5+`) slicing pipeline for **Bambu Lab P1S**.
+Autonomous CAD (`build123d`), cavity-safe `manifold3d` / Blender 5.2 mesh processing, DFM cavity validation, 2D/6-view visual QA, and CLI-verified Bambu Studio `2.9.2` (plus optional OrcaSlicer `2.5+`) slicing pipeline for **Bambu Lab P1S** (default) and **Bambu Lab X2D** (`--printer p1s|x2d` or `DEFAULT_PRINTER` in `.env`).
 
 ## First-Run Setup & Dependency Check (Codex, Claude Code, Cursor, Antigravity)
 
@@ -40,5 +40,5 @@ Whenever a user clones this repo, asks you to install/set it up, or hits a missi
 - `projects/<slug>/`: Isolated project workspaces (`src/`, `models/`, `plates/`, `docs/`, `previews/`).
 - `output/`: Final deliverables and `output/renders/` QA sheets.
 - `models/`: Reference parametric sample (`demo_p1s_mounting_bracket`).
-- `profiles/`: Calibrated JSON filament profiles and Bambu Studio `2.9.2` P1S base schema.
+- `profiles/`: Calibrated JSON filament profiles and Bambu Studio `2.9.2` P1S & X2D base schemas.
 - `scripts/`: Core autonomous pipeline modules.

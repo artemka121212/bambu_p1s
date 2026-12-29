@@ -1,4 +1,4 @@
-# CLAUDE.md — Bambu Lab P1S AI 3D Engineering & Slicing Agent
+# CLAUDE.md — Bambu Lab P1S / X2D AI 3D Engineering & Slicing Agent
 
 Read and follow [`AGENTS.md`](AGENTS.md) and `.agents/rules/` for all CAD, DFM, Blender, and Bambu Studio slicing tasks.
 

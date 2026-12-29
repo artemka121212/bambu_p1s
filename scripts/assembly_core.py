@@ -682,7 +682,8 @@ def auto_nest_parts_on_plates(
     dual_nozzle: bool = False,
 ) -> list[dict]:
     """
-    2D First-Fit Decreasing shelf packer for Bambu Lab P1S (256x256x250 + 18x28 cutter zone).
+    2D First-Fit Decreasing shelf packer for Bambu Lab P1S (256x256x250 + 18x28 cutter)
+    or X2D (256x256x260 single / 235.5x256x256 dual with left 0..20.5mm main-nozzle strip).
     """
     from printer_profiles import get_envelope, get_printer_spec, normalize_printer_key
 

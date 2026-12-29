@@ -1,5 +1,5 @@
 {
-  "name": "ELEGOO ASA / ABS Engineering (Bambu Lab P1S)",
+  "name": "ELEGOO ASA / ABS Engineering (X2D Active Chamber)",
   "preset_id": "elegoo_asa_abs",
   "aliases": [
     "elegoo_asa",
@@ -17,7 +17,7 @@
   },
   "color_hex": "#333333",
   "density_g_cm3": 1.07,
-  "printer": "Bambu Lab P1S (enclosed, pre-soaked bed)",
+  "printer": "Bambu Lab X2D (65C active chamber) / P1S (pre-soaked enclosed)",
   "build_plate": "Textured PEI Plate",
   "temperatures": {
     "nozzle_first_layer": 260,
@@ -25,11 +25,13 @@
     "nozzle_range": [240, 275],
     "bed_textured_pei": 100,
     "bed_initial_layer": 100,
+    "chamber_temp_x2d": 65,
     "part_removal_max_bed_temp_c": 40
   },
   "volumetric_limits": {
     "max_volumetric_speed_quality_mm3_s": 14.0,
-    "max_volumetric_speed_standard_mm3_s": 16.0
+    "max_volumetric_speed_standard_mm3_s": 16.0,
+    "max_volumetric_speed_x2d_mm3_s": 24.0
   },
   "extrusion": {
     "flow_ratio": 0.95,
@@ -71,8 +73,10 @@
       "nozzle_first_layer": 260,
       "nozzle_other_layers": 265,
       "bed_temp": 100,
+      "chamber_temp_x2d": 65,
       "flow_ratio": 0.95,
       "max_volumetric_speed_mm3_s": 16.0,
+      "max_volumetric_speed_x2d_mm3_s": 24.0,
       "pressure_advance_k": 0.028,
       "layer_height_mm": 0.20,
       "initial_layer_height_mm": 0.20,
@@ -98,8 +102,10 @@
       "nozzle_first_layer": 255,
       "nozzle_other_layers": 260,
       "bed_temp": 100,
+      "chamber_temp_x2d": 65,
       "flow_ratio": 0.95,
       "max_volumetric_speed_mm3_s": 18.0,
+      "max_volumetric_speed_x2d_mm3_s": 28.0,
       "pressure_advance_k": 0.020,
       "layer_height_mm": 0.24,
       "initial_layer_height_mm": 0.30,
@@ -120,5 +126,5 @@
       "top_surface_speed": 80
     }
   },
-  "notes": "ELEGOO ASA & ABS profile for outdoor UV/weather-resistant parts, car interior mounts, and high-heat housings (HDT ~95-100C). On Bambu Lab P1S, pre-soak the 100C bed 15-20 min with doors closed before printing and enable an outer brim + post-print chamber venting."
+  "notes": "ELEGOO ASA & ABS profile for outdoor UV/weather-resistant parts, car interior mounts, and high-heat housings (HDT ~95-100C). On Bambu Lab X2D, sets active chamber heating to 65C (M141 S65 + M145 P1 + HEPA/Carbon filter fan). On P1S, pre-soak 100C bed 15-20 min before printing and enable outer brim + post-print chamber venting."
 }

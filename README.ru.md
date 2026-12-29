@@ -1,8 +1,8 @@
 [🇬🇧 English](README.md) | 🇷🇺 **Русский**
 
-# Bambu Lab P1S — AI-агент для CAD, Blender и нарезки 3D-моделей
+# Bambu Lab P1S и X2D — AI-агент для CAD, Blender и нарезки 3D-моделей
 
-Самостоятельный, полностью оффлайн **инструментарий AI-агента для 3D-печати на Bambu Lab P1S**, объединяющий **параметрический CAD (`build123d`)**, **DFM-аудит полостей**, **быстрое лечение сеток `manifold3d` + headless Blender 5.2 с 6-видовым QA** и **CLI-проверяемую нарезку в Bambu Studio `2.9.2`** (с опциональной поддержкой OrcaSlicer `2.5+`).
+Самостоятельный, полностью оффлайн **инструментарий AI-агента для 3D-печати на Bambu Lab P1S и X2D**, объединяющий **параметрический CAD (`build123d`)**, **DFM-аудит полостей**, **быстрое лечение сеток `manifold3d` + headless Blender 5.2 с 6-видовым QA** и **CLI-проверяемую нарезку в Bambu Studio `2.9.2`** (с опциональной поддержкой OrcaSlicer `2.5+`).
 
 Никаких ключей принтера, серверов телеметрии и облачных зависимостей — только инженерный CAD/DFM, визуальные QA-листы, откалиброванные профили пластиков и проверенные `.3mf`-проекты, готовые к печати.
 
@@ -43,7 +43,7 @@
 
 4. **DFM-аудит и CLI-нарезка Bambu Studio `2.9.2` ([`scripts/dfm_validator.py`](scripts/dfm_validator.py), [`scripts/bambu_project_builder.py`](scripts/bambu_project_builder.py), [`scripts/gcode_inspector.py`](scripts/gcode_inspector.py), [`scripts/gcode_postprocess.py`](scripts/gcode_postprocess.py))**
    - Послойное Z-сканирование через `shapely` ловит запломбированные каналы, замкнутые пустоты, неслитые оболочки, нависания и тонкие стенки (`0.2 / 0.4 / 0.6 / 0.8 мм`), автоматически включая `support_on_build_plate_only = 1` для полых деталей.
-   - Запись проверенной C++ JSON-схемы **Bambu Studio `02.09.02.65`** (`str` / `list[str]`): откалиброванные профили P1S (`Aux Fan = 0%` для PETG/ASA/TPU, точный PWM вытяжки, явный `M900` PA), охлаждение `consistent_surface`, глажка поддержек, нативные мосты зенковок, процедурный fuzzy skin (`perlin`, `voronoi`), `--alternate-extra-wall`, `--scarf-seam`, `--ironing` и `--dual` PLA/PETG интерфейс поддержек.
+   - Запись проверенной C++ JSON-схемы **Bambu Studio `02.09.02.65`** (`str` / `list[str]`) для **P1S** (`--printer p1s`, по умолчанию) и **X2D** (`--printer x2d`, двухсопловой `--dual` с нулевой продувкой и активной камерой `65 °C`): откалиброванные профили (`Aux Fan = 0%` для PETG/ASA/TPU, точный PWM вытяжки, явный `M900` PA), охлаждение `consistent_surface`, глажка поддержек, нативные мосты зенковок, процедурный fuzzy skin (`perlin`, `voronoi`), `--alternate-extra-wall`, `--scarf-seam`, `--ironing` и `--dual` PLA/PETG интерфейс поддержек.
    - Каждый `.3mf` проверяется через `bambu-studio.exe --slice 0` (или опционально `--slicer orca --z-contouring` для OrcaSlicer `2.5+`) и `gcode_inspector.py`; `gcode_postprocess.py` добавляет дугобезопасные `brick-layers` (+ `--sine-infill`), `zaa`, `non-planar-ironing`, `layer-rescue`, `inject-pause` и `fuzzy-band` с атомарным пересчётом `.md5` в верхнем регистре.
 
 ---
@@ -101,7 +101,7 @@ pytest -v
 | :--- | :--- |
 | `.agents/` | Агенты (`cad_engineer`, `blender_sculptor`, `visual_inspector`, `print_slicer`), правила печати/оборудования P1S и навыки |
 | `scripts/` | Диагностика и установщик (`setup_doctor`), параметрический CAD и сборки (`cad_core`, `assembly_core`, `calibration_suite`, `relief_generator`, `reverse_engineer`, `cylinder_projector`), DFM-валидатор, лечение `manifold3d`/Blender 5.2 и QA-рендер, сборщик под Bambu Studio `2.9.2`, инспектор и пост-обработка G-code |
-| `profiles/` | Откалиброванные JSON-профили P1S (`petg_rapid_black_bs29_v2.json`, `deeplee_petg_rapid.json`, `deeplee_petg_rapid_white.json`, `black_petg_hf_calibrated.json`, `deeplee_pla_plus_rapid.json`, `elegoo_pla_matte.json`, `elegoo_petg_pro.json`, `elegoo_asa_abs.json`, `elegoo_tpu_95a.json`), `DEEPLEE_ELEGOO_GUIDE.md` и базовая схема BS `02.09.02.65` для P1S |
+| `profiles/` | Откалиброванные JSON-профили P1S / X2D (`petg_rapid_black_bs29_v2.json`, `deeplee_petg_rapid.json`, `deeplee_petg_rapid_white.json`, `black_petg_hf_calibrated.json`, `deeplee_pla_plus_rapid.json`, `elegoo_pla_matte.json`, `elegoo_petg_pro.json`, `elegoo_asa_abs.json`, `elegoo_tpu_95a.json`), `DEEPLEE_ELEGOO_GUIDE.md` и базовые схемы BS `02.09.02.65` для P1S и X2D |
 | `deeplee_rapid_black_petg/` | Двуязычный справочник по профилю DeepLee / ELEGOO Rapid PETG Black (`0.2 / 0.4 / 0.6 / 0.8 мм`) |
 | `models/` | Эталонный параметрический пример (`demo_p1s_mounting_bracket.{step,stl,3mf}`) |
-| `tests/` | Набор автотестов `pytest` (`test_cad_dfm_blender.py`, `test_slicer_gcode_safety.py`, `test_studio_pipeline.py`) |
+| `tests/` | Набор автотестов `pytest` (`test_cad_dfm_blender.py`, `test_slicer_gcode_safety.py`, `test_studio_pipeline.py`, `test_x2d_and_filaments.py`, `test_audit_regressions.py`) |

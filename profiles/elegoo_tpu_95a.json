@@ -1,5 +1,5 @@
 {
-  "name": "ELEGOO / DeepLee TPU 95A (External Direct-Drive Only — NO AMS)",
+  "name": "ELEGOO / DeepLee TPU 95A (External / X2D Direct-Drive Only — NO AMS)",
   "preset_id": "elegoo_tpu_95a",
   "aliases": [
     "tpu_95a",
@@ -18,7 +18,7 @@
   },
   "color_hex": "#111111",
   "density_g_cm3": 1.21,
-  "printer": "Bambu Lab P1S (external rear spool holder — NEVER AMS)",
+  "printer": "Bambu Lab P1S (rear external spool) / X2D (Direct Drive main nozzle — NEVER AMS)",
   "build_plate": "Textured PEI Plate",
   "temperatures": {
     "nozzle_first_layer": 230,
@@ -26,11 +26,13 @@
     "nozzle_range": [220, 245],
     "bed_textured_pei": 45,
     "bed_initial_layer": 45,
+    "chamber_temp_x2d": 0,
     "part_removal_max_bed_temp_c": 40
   },
   "volumetric_limits": {
     "max_volumetric_speed_quality_mm3_s": 3.0,
-    "max_volumetric_speed_standard_mm3_s": 3.6
+    "max_volumetric_speed_standard_mm3_s": 3.6,
+    "max_volumetric_speed_x2d_mm3_s": 5.0
   },
   "extrusion": {
     "flow_ratio": 0.98,
@@ -69,6 +71,7 @@
       "bed_temp": 45,
       "flow_ratio": 0.98,
       "max_volumetric_speed_mm3_s": 3.6,
+      "max_volumetric_speed_x2d_mm3_s": 5.0,
       "layer_height_mm": 0.20,
       "initial_layer_height_mm": 0.20,
       "line_width_mm": 0.42,
@@ -88,5 +91,5 @@
       "top_surface_speed": 35
     }
   },
-  "notes": "CRITICAL: NEVER load flexible TPU 95A into an enclosed AMS! Feed from the external rear spool holder directly into the P1S Direct Drive extruder. Dry thoroughly at 55C for 6h to prevent foamy stringing."
+  "notes": "CRITICAL: NEVER load flexible TPU 95A into an enclosed AMS! Feed from the external rear spool directly into the Direct Drive extruder (on X2D, put TPU on Direct Drive Nozzle 1 and rigid PLA/PETG on Bowden Nozzle 2 for dual-material shock-mounted parts). Dry thoroughly at 55C for 6h to prevent foamy stringing."
 }

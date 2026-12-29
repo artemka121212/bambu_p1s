@@ -21,7 +21,6 @@ import json
 import math
 import os
 import sys
-from pathlib import Path
 
 import numpy as np
 import shapely
@@ -313,6 +312,9 @@ def analyze_z_cavities(mesh: trimesh.Trimesh, num_slices: int = 45) -> dict:
         "plugged_z_ranges_mm": [],
         "enclosed_cavity_detected": False,
         "max_cavity_diameter_mm": 0.0,
+        "bore_track_count": 0,
+        "failed_slices": 0,
+        "indeterminate": False,
     }
     z_min, z_max = float(mesh.bounds[0][2]), float(mesh.bounds[1][2])
     height = z_max - z_min
@@ -320,27 +322,41 @@ def analyze_z_cavities(mesh: trimesh.Trimesh, num_slices: int = 45) -> dict:
         return empty_res
 
     eff_slices = max(int(num_slices), min(110, int(math.ceil(height / 2.2))))
-    margin = min(0.4, height * 0.03)
-    zs = np.linspace(z_min + margin, z_max - margin, eff_slices)
+    # Sample strictly near bottom and top boundaries (0.15 mm) so thin intact floors/roofs
+    # (e.g. 0.6 mm / 1.0 mm) are always probed directly rather than skipped by interior slices (R5).
+    edge_margin = min(0.15, height * 0.02)
+    zs = np.linspace(z_min + edge_margin, z_max - edge_margin, eff_slices)
     profile = []
+    failed_slices = 0
 
     for z in zs:
-        try:
-            solid_area, cav_polys = slice_mesh_z_polygons(mesh, float(z))
-            cav_area = sum(p.area for p in cav_polys)
-            max_d = max((2.0 * math.sqrt(p.area / math.pi) for p in cav_polys), default=0.0)
-            profile.append({
-                "z": round(float(z), 2),
-                "solid_area": round(solid_area, 2),
-                "cavity_count": len(cav_polys),
-                "cavity_area": round(cav_area, 2),
-                "max_hyd_diam": round(max_d, 2),
-                "polys": cav_polys,
-            })
-        except Exception:
-            continue
+        sliced_ok = False
+        for dz_try in (0.0, 0.013, -0.013, 0.031, -0.031):
+            z_try = float(z) + dz_try
+            if z_try <= z_min + 1e-4 or z_try >= z_max - 1e-4:
+                continue
+            try:
+                solid_area, cav_polys = slice_mesh_z_polygons(mesh, z_try)
+                cav_area = sum(p.area for p in cav_polys)
+                max_d = max((2.0 * math.sqrt(p.area / math.pi) for p in cav_polys), default=0.0)
+                profile.append({
+                    "z": round(float(z), 2),
+                    "solid_area": round(solid_area, 2),
+                    "cavity_count": len(cav_polys),
+                    "cavity_area": round(cav_area, 2),
+                    "max_hyd_diam": round(max_d, 2),
+                    "polys": cav_polys,
+                })
+                sliced_ok = True
+                break
+            except Exception:
+                continue
+        if not sliced_ok:
+            failed_slices += 1
 
     if not profile:
+        empty_res["failed_slices"] = failed_slices
+        empty_res["indeterminate"] = failed_slices > 0
         return empty_res
 
     # Significant single bore (> 25 mm^2, i.e., > ~5.6 mm diameter) — NOT sum of 4 tiny holes!
@@ -349,45 +365,139 @@ def analyze_z_cavities(mesh: trimesh.Trimesh, num_slices: int = 45) -> dict:
     has_cavity = any(sig_cav)
     max_cav_diam = max((p["max_hyd_diam"] for p in profile), default=0.0)
 
-    is_open_top = bool(sig_cav[-1] or (len(sig_cav) > 1 and sig_cav[-2]))
-    is_open_bottom = bool(sig_cav[0] or (len(sig_cav) > 1 and sig_cav[1]))
+    # A valid solid boundary sample at z_min+edge_margin / z_max-edge_margin MUST NOT be
+    # overridden by the next interior slice (fixes thin 0.6–1.0 mm closed floor false through-bore! R5).
+    is_open_top = bool(sig_cav[-1])
+    is_open_bottom = bool(sig_cav[0])
 
-    # Detect true plugged mid-bore diaphragms: significant cavity below -> solid gap -> spatially overlapping cavity above
-    plugged_ranges = []
-    n = len(sig_cav)
-    i = 0
-    while i < n:
-        if not sig_cav[i]:
-            j = i
-            while j < n and not sig_cav[j]:
-                j += 1
-            if i > 0 and j < n and profile[i]["solid_area"] > 25.0:
-                below_polys = [p for row_p in sig_polys[max(0, i - 3):i] for p in row_p]
-                above_polys = [p for row_p in sig_polys[j:min(n, j + 3)] for p in row_p]
-                overlaps_same_bore = any(
-                    pb.intersects(pa)
-                    and pb.intersection(pa).area > 12.0
-                    and (pb.intersection(pa).area / max(pb.union(pa).area, 1e-6)) >= 0.25
-                    for pb in below_polys
-                    for pa in above_polys
-                )
-                if overlaps_same_bore:
-                    plugged_ranges.append([profile[i]["z"], profile[j - 1]["z"]])
-            i = j
-        else:
-            i += 1
+    # Track each independent bore spatially across Z planes so an open neighbor bore NEVER masks a plugged bore!
+    n = len(profile)
+    tracks: list[dict] = []
+
+    def _same_bore(pa, pb) -> bool:
+        if not pa.intersects(pb):
+            return False
+        inter = pa.intersection(pb).area
+        if inter <= 12.0:
+            return False
+        iou = inter / max(pa.union(pb).area, 1e-6)
+        return iou >= 0.25
+
+    for idx_z, row_ps in enumerate(sig_polys):
+        for poly in row_ps:
+            matched_track = None
+            best_iou = 0.0
+            for tr in tracks:
+                rep_p = tr["rep_poly"]
+                if _same_bore(poly, rep_p):
+                    iou = poly.intersection(rep_p).area / max(poly.union(rep_p).area, 1e-6)
+                    if iou > best_iou:
+                        best_iou = iou
+                        matched_track = tr
+            if matched_track is None:
+                tracks.append({"rep_poly": poly, "present": {idx_z}})
+            else:
+                matched_track["present"].add(idx_z)
+
+    def _connects_adjacent(pa, pb) -> bool:
+        """True when two opening polygons on neighboring Z planes share a continuous fluid/bore connection (H09/V03)."""
+        if not pa.intersects(pb):
+            return False
+        inter = pa.intersection(pb).area
+        if inter <= 12.0:
+            return False
+        min_a = max(min(pa.area, pb.area), 1e-6)
+        return (inter / min_a) >= 0.50
+
+    # Build adjacent-plane directed connectivity: (z_idx, poly_idx) -> [(z_idx + 1, next_poly_idx), ...]
+    adj_up: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for k in range(n - 1):
+        for a_i, pa in enumerate(sig_polys[k]):
+            nbrs = [
+                (k + 1, b_i)
+                for b_i, pb in enumerate(sig_polys[k + 1])
+                if _connects_adjacent(pa, pb)
+            ]
+            if nbrs:
+                adj_up[(k, a_i)] = nbrs
+
+    def _has_connected_path(start_nodes: list[tuple[int, int]], target_nodes: set[tuple[int, int]], max_z_idx: int) -> bool:
+        """BFS upward along adjacent-plane opening overlaps strictly up to max_z_idx (V03)."""
+        if not start_nodes or not target_nodes:
+            return False
+        queue = list(start_nodes)
+        visited = set(start_nodes)
+        while queue:
+            cur = queue.pop(0)
+            if cur in target_nodes:
+                return True
+            if cur[0] >= max_z_idx:
+                continue
+            for nxt in adj_up.get(cur, ()):
+                if nxt not in visited and nxt[0] <= max_z_idx:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        return False
+
+    # True through-bore requires an actual connected opening path linking the near-bottom
+    # boundary section (idx 0) all the way to the near-top boundary section (idx n-1) (V03/R5)!
+    bot_starts = [(0, p_i) for p_i in range(len(sig_polys[0]))]
+    top_targets = {(n - 1, p_i) for p_i in range(len(sig_polys[n - 1]))}
+    has_connected_through_bore = bool(has_cavity and _has_connected_path(bot_starts, top_targets, n - 1))
+
+    plugged_ranges: list[list[float]] = []
+    seen_ranges: set[tuple[float, float]] = set()
+    for tr in tracks:
+        rep_poly = tr["rep_poly"]
+        # First find candidate gaps strictly between slices where THIS bore track itself exists
+        # (prevents small bottom Gridfinity magnet holes from pairing with a huge upper bin cavity).
+        own_pres = [k in tr["present"] for k in range(n)]
+        i = 0
+        while i < n:
+            if not own_pres[i]:
+                j = i
+                while j < n and not own_pres[j]:
+                    j += 1
+                if i > 0 and j < n:
+                    # A stepped channel bridges [i..j-1] ONLY if a connected path links slice (i-1)
+                    # through adjacent overlapping openings to slice j (offset blind bores fail this! V03).
+                    starts_gap = [
+                        (i - 1, p_i)
+                        for p_i, p in enumerate(sig_polys[i - 1])
+                        if _same_bore(p, rep_poly)
+                    ]
+                    targets_gap = {
+                        (j, p_i)
+                        for p_i, p in enumerate(sig_polys[j])
+                        if _same_bore(p, rep_poly)
+                    }
+                    is_bridged = _has_connected_path(starts_gap, targets_gap, j)
+                    if not is_bridged and any(profile[k]["solid_area"] > 25.0 for k in range(i, j)):
+                        rng = (profile[i]["z"], profile[j - 1]["z"])
+                        if rng not in seen_ranges:
+                            seen_ranges.add(rng)
+                            plugged_ranges.append([rng[0], rng[1]])
+                i = j
+            else:
+                i += 1
+    plugged_ranges.sort()
 
     enclosed_cavity = bool(has_cavity and (not is_open_top) and (not is_open_bottom))
+    # Any unrecoverable failed Z-section makes cavity continuity indeterminate (H09)
+    indeterminate = failed_slices > 0
 
     return {
         "has_internal_cavity": has_cavity,
         "is_open_top_container": bool(has_cavity and is_open_top and not is_open_bottom),
         "is_open_bottom_cavity": bool(has_cavity and is_open_bottom and not is_open_top),
-        "is_through_bore": bool(has_cavity and is_open_top and is_open_bottom),
+        "is_through_bore": has_connected_through_bore,
         "plugged_cavity_detected": len(plugged_ranges) > 0,
         "plugged_z_ranges_mm": plugged_ranges,
         "enclosed_cavity_detected": enclosed_cavity,
         "max_cavity_diameter_mm": round(max_cav_diam, 2),
+        "bore_track_count": len(tracks),
+        "failed_slices": failed_slices,
+        "indeterminate": indeterminate,
     }
 
 
@@ -570,8 +680,9 @@ def run_dfm_audit(
     nozzle_mm: float = 0.4,
     printer: str = None,
     dual_nozzle: bool = False,
+    allow_multi_shell: bool = False,
 ) -> tuple[dict, trimesh.Trimesh]:
-    """Full DFM & Printability audit for Bambu Lab P1S (0.2 / 0.4 / 0.6 / 0.8 mm nozzle)."""
+    """Full DFM & Printability audit for Bambu Lab P1S or X2D (0.2 / 0.4 / 0.6 / 0.8 mm nozzle)."""
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"File not found: {file_path}")
 
@@ -643,12 +754,21 @@ def run_dfm_audit(
         issues.append(f"Part base is not grounded at Z=0 (Zmin={z_min:.3f}mm).")
     if topo["overlapping_unmerged_shells"]:
         issues.append(f"Unmerged overlapping boolean shells detected (overlap={topo['overlap_volume_mm3']} mm3) -- will cause slicer Even-Odd voids!")
+    if not allow_multi_shell and topo["shell_count"] != 1:
+        issues.append(
+            f"Disconnected multi-shell mesh detected (shell_count={topo['shell_count']}; "
+            "standalone print requires shell_count == 1, or pass --allow-multi-shell for intentional assemblies)."
+        )
     if topo["trapped_void_count"] > 0:
         warnings.append(f"Detected {topo['trapped_void_count']} trapped internal void/shell(s).")
     if topo["floating_debris_count"] > 0:
         warnings.append(f"Detected {topo['floating_debris_count']} tiny disconnected floating mesh island(s).")
     if cavities["plugged_cavity_detected"]:
         issues.append(f"PLUGGED CAVITY DETECTED at Z={cavities['plugged_z_ranges_mm']} mm! An internal bore/cup is blocked by a solid diaphragm.")
+    if cavities.get("indeterminate"):
+        issues.append(
+            f"Cavity continuity check indeterminate ({cavities.get('failed_slices')} failed Z-slice sections)."
+        )
     if cavities["enclosed_cavity_detected"]:
         warnings.append("Fully enclosed hollow cavity detected: ensure internal roof is self-supporting (<=45 deg arch) and enable 'support_on_build_plate_only'.")
     if overhangs["has_risky_internal_ceiling"]:
@@ -690,7 +810,8 @@ def run_dfm_audit(
         "bed_contact_area_mm2": round(bed_contact_mm2, 1),
         "slenderness_ratio": round(slenderness, 2),
         "needs_brim": needs_brim,
-        "volume_cm3": round(volume_cm3, 2) if volume_cm3 > 0 else "N/A (non-manifold)",
+        "volume_cm3": round(volume_cm3, 2) if (is_watertight and volume_cm3 > 0) else None,
+        "volume_display": f"{volume_cm3:.2f}" if (is_watertight and volume_cm3 > 0) else "N/A (non-manifold)",
         "surface_area_cm2": round(surface_area_cm2, 2),
         "euler_number": topo["euler_number"],
         "topology": topo,
@@ -732,14 +853,23 @@ def print_dfm_report(report: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DFM & Cavity Printability Validator for Bambu Lab P1S")
+    parser = argparse.ArgumentParser(description="DFM & Cavity Printability Validator for Bambu Lab P1S / X2D")
     parser.add_argument("model", help="Path to STL / 3MF / OBJ file")
+    parser.add_argument("--printer", choices=["p1s", "x2d"], default=None, help="Target printer ('p1s' or 'x2d', default from .env)")
+    parser.add_argument("--dual-nozzle", action="store_true", help="Validate against X2D dual-nozzle common print zone (235.5x256x256 mm)")
     parser.add_argument("--nozzle", type=float, choices=[0.2, 0.4, 0.6, 0.8], default=0.4, help="Nozzle diameter in mm (0.2, 0.4, 0.6, or 0.8)")
-    parser.add_argument("--json", action="store_true", help="Output structured JSON report")
+    parser.add_argument("--allow-multi-shell", action="store_true", help="Permit shell_count > 1 for intentional paired/multi-part exports")
+    parser.add_argument("--json", action="store_true", help="Output JSON report")
     args = parser.parse_args()
 
     try:
-        report, _ = run_dfm_audit(args.model, nozzle_mm=args.nozzle, printer="p1s")
+        report, _ = run_dfm_audit(
+            args.model,
+            nozzle_mm=args.nozzle,
+            printer=args.printer,
+            dual_nozzle=args.dual_nozzle,
+            allow_multi_shell=args.allow_multi_shell,
+        )
     except Exception as exc:
         print(f"[X] DFM audit error: {exc}", file=sys.stderr)
         sys.exit(1)

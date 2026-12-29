@@ -438,7 +438,13 @@ def main() -> None:
             nozzle_mm=args.nozzle,
         )
     print(json.dumps({k: v for k, v in res.items() if k != "dfm_report"}, indent=2, ensure_ascii=False))
-    sys.exit(0 if res["dfm_passed"] else 2)
+    if not res["dfm_passed"]:
+        sys.exit(2)
+    if args.ams_painting and args.build_3mf:
+        sv = res.get("slice_verification") or {}
+        if not sv.get("verified", False):
+            sys.exit(1)
+    sys.exit(0)
 
 
 if __name__ == "__main__":

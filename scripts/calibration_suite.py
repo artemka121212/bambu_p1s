@@ -39,8 +39,9 @@ from build123d import (
 )
 
 from cad_core import export_cad_part, make_heat_set_insert_cutter
+from printer_profiles import PROFILES_DIR as _CANONICAL_PROFILES_DIR, get_writable_profiles_dir
 
-PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
+PROFILES_DIR = get_writable_profiles_dir()
 
 
 def generate_calibration_coupon(
@@ -139,9 +140,36 @@ def save_calibrated_profile(
     mvs: float = 21.0,
     color_hex: str = "#1A1A1A",
     notes: str = "",
+    printer: str = None,
 ) -> Path:
     """Writes or merges a nozzle entry into a schema-compatible filament preset JSON in profiles/."""
+    import math
+    import os
+    from printer_profiles import get_printer_spec
+
+    spec = get_printer_spec(printer)
+    max_bed_c = float(spec.get("max_bed_temp_c", 100))
+    max_noz_c = float(spec.get("max_nozzle_temp_c", 300))
+    max_flow_s = float(spec.get("max_flow_mm3_s", 22.0))
+
+    for lbl, val, lo, hi in (
+        ("nozzle_mm", nozzle_mm, 0.15, 1.2),
+        ("nozzle_temp", nozzle_temp, 150.0, max_noz_c),
+        ("bed_temp", bed_temp, 0.0, max_bed_c),
+        ("flow_ratio", flow_ratio, 0.5, 1.5),
+        ("pa_k", pa_k, 0.0, 0.5),
+        ("mvs", mvs, 0.5, max_flow_s),
+    ):
+        fv = float(val)
+        if not math.isfinite(fv) or fv < lo or fv > hi:
+            raise ValueError(
+                f"Invalid calibration parameter '{lbl}'={val!r}: must be finite and in [{lo}, {hi}] "
+                f"for {spec['display_name']}."
+            )
+
     slug = re.sub(r"[^a-z0-9_]+", "_", profile_name.lower().strip()).strip("_")
+    if not slug:
+        raise ValueError(f"Invalid profile_name {profile_name!r}")
     is_petg = "petg" in material_type.lower()
     nz_key = f"{float(nozzle_mm):.1f}"
 
@@ -149,10 +177,28 @@ def save_calibrated_profile(
     out_path = PROFILES_DIR / f"{slug}.json"
     existing = {}
     if out_path.exists():
+        # Preserve malformed/unreadable existing preset files rather than silently wiping them (L02)!
         try:
-            existing = json.loads(out_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(
+                f"Existing preset '{out_path}' is unreadable or malformed JSON ({exc}); "
+                "refusing to overwrite."
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"Existing preset '{out_path}' must contain a JSON object; refusing to overwrite.")
+        existing = loaded
+    elif PROFILES_DIR == get_writable_profiles_dir() and _CANONICAL_PROFILES_DIR != PROFILES_DIR:
+        # When creating a user override for a bundled preset inside an installed wheel, seed
+        # non-calibrated metadata/aliases/other nozzles from the bundled read-only preset (R4).
+        bundled_path = _CANONICAL_PROFILES_DIR / f"{slug}.json"
+        if bundled_path.is_file():
+            try:
+                loaded = json.loads(bundled_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                pass
 
     nozzles = dict(existing.get("nozzles") or {})
     nozzles[nz_key] = {
@@ -212,7 +258,13 @@ def save_calibrated_profile(
         "nozzles": nozzles,
     }
 
-    out_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_path = out_path.with_name(f"{out_path.stem}.{os.getpid()}.tmp.json")
+    try:
+        tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 
@@ -236,6 +288,7 @@ def main() -> None:
     p_save.add_argument("--mvs", type=float, default=21.0)
     p_save.add_argument("--color", default="#1A1A1A")
     p_save.add_argument("--notes", default="")
+    p_save.add_argument("--printer", choices=["p1s", "x2d"], default=None)
 
     args = parser.parse_args()
     if args.cmd == "generate":
@@ -245,7 +298,7 @@ def main() -> None:
     elif args.cmd == "save-profile":
         path = save_calibrated_profile(
             args.name, args.material, args.nozzle, args.nozzle_temp, args.bed_temp,
-            args.flow, args.pa, args.mvs, args.color, args.notes,
+            args.flow, args.pa, args.mvs, args.color, args.notes, printer=args.printer,
         )
         print(json.dumps({"saved_profile": str(path)}, indent=2))
 
